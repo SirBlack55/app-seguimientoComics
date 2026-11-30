@@ -123,10 +123,17 @@ function pickColor() {
   return COLORS.reduce((best, c) => (used.get(c) < used.get(best) ? c : best), COLORS[0]);
 }
 
+/** Portadas que ya se han cargado en esta sesión: se pintan al instante, sin lazy ni fundido. */
+const loadedCovers = new Set();
+
 function cover(img, name, color, inner = '') {
-  return `<span class="cv" style="--c:${esc(color)}"><b>${esc(name)}</b>${
-    img ? `<img src="${esc(img)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ''
-  }${inner}</span>`;
+  let imgHtml = '';
+  if (img) {
+    imgHtml = loadedCovers.has(img)
+      ? `<img src="${esc(img)}" alt="" decoding="sync" referrerpolicy="no-referrer">`
+      : `<img src="${esc(img)}" alt="" loading="lazy" decoding="async" class="fade" referrerpolicy="no-referrer">`;
+  }
+  return `<span class="cv" style="--c:${esc(color)}"><b>${esc(name)}</b>${imgHtml}${inner}</span>`;
 }
 
 function toast(text, action) {
@@ -769,6 +776,14 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && ui.sheet) goBack('sheet');
 });
 
+// Cuando una portada nueva termina de cargar, aparece con un fundido suave y se recuerda.
+document.addEventListener('load', e => {
+  const img = e.target;
+  if (img.tagName !== 'IMG' || !img.closest('.cv')) return;
+  loadedCovers.add(img.getAttribute('src'));
+  img.classList.add('in');
+}, true);
+
 // Si una portada no carga, se quita y queda el fondo de color con el título.
 document.addEventListener('error', e => {
   if (e.target.tagName === 'IMG' && e.target.closest('.cv')) e.target.remove();
@@ -818,8 +833,9 @@ function render() {
     b.classList.toggle('on', on);
     if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   });
-  renderLibrary();
-  renderCalendar();
+  // Solo se pinta la pestaña visible (menos trabajo y sin recrear portadas ocultas).
+  if (ui.tab === 'lib') renderLibrary();
+  if (ui.tab === 'cal') renderCalendar();
   renderSheet();
   renderSettings();
 }
