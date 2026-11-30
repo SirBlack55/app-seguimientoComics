@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' https: data:; connect-src 'self' https:; manifest-src 'self'; worker-src 'self'">
-<meta name="theme-color" content="#F1F2F4" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0E1014" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#06070D">
+<meta name="color-scheme" content="dark">
 <meta name="apple-mobile-web-app-title" content="Cómics">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" href="icon-192.png">
 <link rel="preload" href="fonts/bricolage-grotesque-latin-800-normal.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/instrument-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
@@ -23,7 +23,7 @@
 
   <section id="v-cal" hidden>
     <h1>Calendario</h1>
-    <h2 style="margin-top:0">Próximamente</h2>
+    <h2 style="margin-top:0">Próximos lanzamientos</h2>
     <div class="rail" id="rail"></div>
     <div class="cal">
       <div class="bar">
@@ -34,14 +34,14 @@
       <div class="grid" id="grid"></div>
       <div id="daylist"></div>
     </div>
-    <p class="mu" style="margin-top:10px">~ = fecha aproximada (fecha de portada; suele salir antes).</p>
+    <p class="mu note">Las fechas con ~ son aproximadas: es la fecha de portada y el número suele salir antes.</p>
   </section>
 
   <section id="v-add" hidden>
     <h1>Añadir serie</h1>
     <div class="row" style="flex-wrap:nowrap;margin-bottom:16px">
       <input type="text" id="q" placeholder="Ej: amazing spider-man" aria-label="Buscar serie" enterkeyhint="search">
-      <button class="btn" id="go">Buscar</button>
+      <button class="btn pri" id="go">Buscar</button>
     </div>
     <div id="res"></div>
   </section>
@@ -53,7 +53,7 @@
       <p class="mu" style="margin:4px 0 10px">Solo la dirección base, sin nada después de workers.dev.</p>
       <input type="url" id="api" placeholder="https://comics.tu-usuario.workers.dev" inputmode="url" autocomplete="off">
       <div class="row" style="margin-top:10px">
-        <button class="btn" id="save-api">Guardar y probar</button>
+        <button class="btn pri" id="save-api">Guardar y probar</button>
         <button class="btn" id="refresh-all">Actualizar todo</button>
       </div>
     </div>
@@ -67,17 +67,17 @@
       </div>
       <p class="mu" id="backup-info" style="margin-top:10px"></p>
     </div>
-    <div class="panel"><button class="btn" id="wipe">Borrar todos los datos</button></div>
+    <div class="panel"><button class="btn danger" id="wipe">Borrar todos los datos</button></div>
   </section>
 </main>
 
 <div id="sheet" hidden></div>
 
 <nav>
-  <button data-tab="lib" class="on"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3zM5 17a3 3 0 0 1 3-3h11"/></svg>Biblioteca</button>
-  <button data-tab="cal"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4"/></svg>Calendario</button>
-  <button data-tab="add"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>Añadir</button>
-  <button data-tab="set"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>Ajustes</button>
+  <button data-tab="lib" class="on" aria-label="Biblioteca"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3zM5 17a3 3 0 0 1 3-3h11"/></svg><span class="lb">Biblioteca</span></button>
+  <button data-tab="cal" aria-label="Calendario"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="5" width="16" height="15" rx="2"/><path d="M4 10h16M9 3v4M15 3v4"/></svg><span class="lb">Calendario</span></button>
+  <button data-tab="add" aria-label="Añadir"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="lb">Añadir</span></button>
+  <button data-tab="set" aria-label="Ajustes"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg><span class="lb">Ajustes</span></button>
 </nav>
 
 <script src="app.js"></script>

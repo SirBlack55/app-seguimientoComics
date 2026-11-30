@@ -5,7 +5,7 @@
    ============================================================ */
 const STORAGE_KEY = 'comics-pwa-v1';           // no cambiar: es donde ya están tus datos
 const DATA_VERSION = 2;
-const COLORS = ['#FFD23F', '#FF8FA3', '#7EE0C3', '#8FB8FF', '#C3A6FF', '#FFB36B'];
+const COLORS = ['#FFD23F', '#FF6B9A', '#4FE0C0', '#6FA2FF', '#B48CFF', '#FF9A4D'];
 const MAX_PAGES = 50;                          // páginas de Metron por serie
 const AUTO_REFRESH_MS = 12 * 60 * 60 * 1000;   // auto-actualizar series con más de 12 h
 const FETCH_TIMEOUT_MS = 15000;
@@ -34,6 +34,8 @@ const ui = {
   libScroll: 0,
   searchResults: [],
   refreshing: false,
+  lastOpened: null,       // última serie abierta (para la animación de vuelta)
+  pop: null,              // elemento que debe rebotar en el próximo pintado
 };
 
 function defaultState() {
@@ -80,6 +82,19 @@ const toDate = iso => new Date(iso + 'T00:00:00');
 const fmtLong = iso => toDate(iso).toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' });
 const fmtShort = iso => toDate(iso).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' });
 
+const fmtDay = iso => toDate(iso).toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric', month: 'long' });
+const cap = str => str.charAt(0).toUpperCase() + str.slice(1);
+const daysUntil = iso => Math.round((toDate(iso) - toDate(today())) / 864e5);
+
+/** Cuenta atrás para el bocadillo: «Sale en 3 días», o versión corta «3 días». */
+function countdown(issue, short) {
+  const d = daysUntil(issue.date);
+  const ap = issue.approx ? '~' : '';
+  if (d <= 0) return short ? 'Hoy' : 'Sale hoy';
+  if (d === 1) return short ? 'Mañana' : 'Sale mañana';
+  return short ? `${ap}${d} días` : `Sale en ${ap}${d} días`;
+}
+
 /** Fecha de un número, con "~" si es la de portada (aproximada). */
 const issueDate = (issue, long) =>
   issue.date ? (issue.approx ? '~' : '') + (long ? fmtLong(issue.date) : fmtShort(issue.date)) : 'Sin fecha';
@@ -105,6 +120,7 @@ function seriesStats(series) {
   const released = series.issues.filter(i => isReleased(i, t));
   const read = series.issues.filter(i => i.read).length;
   const upcoming = series.issues.filter(i => i.date && i.date > t).sort(byDate);
+  const nextOut = series.issues.filter(i => i.date && i.date >= t).sort(byDate)[0] || null;
   return {
     total: series.issues.length,
     released: released.length,
@@ -112,7 +128,7 @@ function seriesStats(series) {
     read,
     unread: released.filter(i => !i.read).length,
     upcoming: upcoming.length,
-    next: upcoming[0] || null,
+    next: nextOut,
     progress: released.length ? Math.min(1, read / released.length) : 0,
   };
 }
@@ -126,14 +142,21 @@ function pickColor() {
 /** Portadas que ya se han cargado en esta sesión: se pintan al instante, sin lazy ni fundido. */
 const loadedCovers = new Set();
 
-function cover(img, name, color, inner = '') {
+function cover(img, name, color, inner = '', opts = {}) {
   let imgHtml = '';
   if (img) {
     imgHtml = loadedCovers.has(img)
       ? `<img src="${esc(img)}" alt="" decoding="sync" referrerpolicy="no-referrer">`
       : `<img src="${esc(img)}" alt="" loading="lazy" decoding="async" class="fade" referrerpolicy="no-referrer">`;
   }
-  return `<span class="cv" style="--c:${esc(color)}"><b>${esc(name)}</b>${imgHtml}${inner}</span>`;
+  const vt = opts.vt ? `;view-transition-name:${opts.vt}` : '';
+  return `<span class="cv${opts.pop ? ' pop' : ''}" style="--c:${esc(color)}${vt}"><b>${esc(name)}</b>${imgHtml}${inner}</span>`;
+}
+
+/** La portada desenfocada que ilumina el fondo de una pantalla. */
+function backdrop(img, color) {
+  return `<span class="backdrop" style="--c:${esc(color)}" aria-hidden="true">${
+    img ? `<img src="${esc(img)}" alt="" decoding="async" referrerpolicy="no-referrer">` : ''}</span>`;
 }
 
 function toast(text, action) {
@@ -256,26 +279,59 @@ async function refreshAll(quiet) {
    ============================================================ */
 const navSnapshot = () => ({ tab: ui.tab, openId: ui.openId, sheet: ui.sheet });
 
-function navigate(changes) {
-  const wasOpen = ui.openId;
-  if (changes.openId && !wasOpen) ui.libScroll = window.scrollY;
-  Object.assign(ui, changes);
-  history.pushState(navSnapshot(), '');
-  render();
-  if ('tab' in changes || ('openId' in changes && changes.openId)) window.scrollTo(0, 0);
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+
+/** Ejecuta un cambio de vista con transición animada si el navegador la soporta. */
+function withTransition(update) {
+  if (!document.startViewTransition || reduceMotion.matches) { update(); return; }
+  document.startViewTransition(update);
+}
+
+function clearCoverNames() {
+  document.querySelectorAll('.cv').forEach(c => c.style.removeProperty('view-transition-name'));
+}
+
+function navigate(changes, fromCover) {
+  const big = 'tab' in changes || 'openId' in changes;
+  const apply = () => {
+    if (changes.openId && !ui.openId) ui.libScroll = window.scrollY;
+    if (changes.openId) ui.lastOpened = changes.openId;
+    Object.assign(ui, changes);
+    history.pushState(navSnapshot(), '');
+    render();
+    if ('tab' in changes || changes.openId) window.scrollTo(0, 0);
+  };
+  if (!big) { apply(); return; }
+  clearCoverNames();
+  if (fromCover) fromCover.style.viewTransitionName = 'hero-cover';
+  withTransition(apply);
 }
 
 window.addEventListener('popstate', e => {
   const st = e.state || {};
+  const next = {
+    tab: TABS.includes(st.tab) ? st.tab : 'lib',
+    openId: st.openId && findSeries(st.openId) ? st.openId : null,
+    sheet: st.sheet && findIssue(st.sheet) ? st.sheet : null,
+  };
   const wasOpen = ui.openId;
   const hadSheet = ui.sheet;
-  ui.tab = TABS.includes(st.tab) ? st.tab : 'lib';
-  ui.openId = st.openId && findSeries(st.openId) ? st.openId : null;
-  ui.sheet = st.sheet && findIssue(st.sheet) ? st.sheet : null;
-  if (!ui.openId) ui.quick = false;
-  render();
-  if (wasOpen && !ui.openId) window.scrollTo(0, ui.libScroll);
-  if (hadSheet && !ui.sheet) restoreFocus(hadSheet);
+  const big = next.tab !== ui.tab || String(next.openId) !== String(ui.openId);
+  const apply = () => {
+    Object.assign(ui, next);
+    if (!ui.openId) ui.quick = false;
+    render();
+    if (wasOpen && !ui.openId) window.scrollTo(0, ui.libScroll);
+  };
+  if (big) {
+    clearCoverNames();
+    const heroCover = document.querySelector('.hero .cv');
+    if (heroCover && wasOpen && !next.openId && next.tab === 'lib') heroCover.style.viewTransitionName = 'hero-cover';
+    withTransition(apply);
+  } else {
+    apply();
+  }
+  if (hadSheet && !next.sheet) restoreFocus(hadSheet);
 });
 
 /** Cierra la capa superior usando el historial si fue abierta con navigate(). */
@@ -335,21 +391,100 @@ function renderLibrary() {
   el.innerHTML = renderSeriesDetail(series);
 }
 
+/** El próximo número que sale entre las series que sigues. */
+function featuredRelease() {
+  const t = today();
+  let best = null;
+  state.series.forEach(series => {
+    if (!series.follow) return;
+    series.issues.forEach(issue => {
+      if (issue.date && issue.date >= t && (!best || issue.date < best.issue.date)) best = { series, issue };
+    });
+  });
+  return best;
+}
+
+/** Series empezadas con el siguiente número publicado por leer, las más recientes primero. */
+function continueReading() {
+  const out = [];
+  state.series.forEach(series => {
+    const read = series.issues.filter(i => i.read);
+    if (!read.length) return;
+    const released = series.issues.filter(i => isReleased(i)).sort(byNumber);
+    let lastRead = -1;
+    released.forEach((i, k) => { if (i.read) lastRead = k; });
+    const next = released.slice(lastRead + 1).find(i => !i.read) || released.find(i => !i.read);
+    if (!next) return;
+    out.push({ series, issue: next, last: Math.max(0, ...read.map(i => i.readAt || 0)) });
+  });
+  return out.sort((a, b) => b.last - a.last);
+}
+
+function readingStats() {
+  const month = today().slice(0, 7);
+  let total = 0, thisMonth = 0, upToDate = 0;
+  state.series.forEach(s => {
+    const st = seriesStats(s);
+    total += st.read;
+    if (st.released && !st.unread) upToDate++;
+    s.issues.forEach(i => { if (i.read && i.readAt && isoDate(new Date(i.readAt)).slice(0, 7) === month) thisMonth++; });
+  });
+  return { total, thisMonth, upToDate };
+}
+
 function renderShelf() {
   if (!state.series.length) {
-    return '<h1>Biblioteca</h1><p class="mu">Tu biblioteca está vacía. Busca una serie en la pestaña Añadir.</p>';
+    return `<h1>Biblioteca</h1><div class="empty">
+      <span class="bubble big">¡Empieza tu colección!</span>
+      <p class="mu" style="margin-bottom:18px">Busca una serie para seguir sus lanzamientos y marcar lo que lees.</p>
+      <button class="btn pri" data-action="go-add">Buscar series</button></div>`;
   }
   const buy = toBuy();
-  let html = `<h1>Biblioteca</h1>
-    <div class="seg" role="tablist">
+  const feat = featuredRelease();
+  const stats = readingStats();
+  const cont = continueReading();
+  let html = '';
+
+  if (feat) {
+    const { series: s, issue: i } = feat;
+    const img = i.img || s.img;
+    html += `<div class="feat-wrap">${backdrop(img, s.color)}<h1>Biblioteca</h1>
+      <div class="feat" style="--c:${esc(s.color)}">
+        <button class="feat-cover" data-action="open-series" data-id="${esc(s.id)}" aria-label="Ver ${esc(s.name)}">${cover(img, s.name + ' #' + i.n, s.color)}</button>
+        <div class="feat-info">
+          <span class="bubble big">${countdown(i)}</span>
+          <h2>${esc(s.name)} #${esc(i.n)}</h2>
+          <p class="mu">${cap(fmtDay(i.date))}${i.approx ? ', fecha aproximada' : ''}</p>
+          <button class="btn pri sm" data-action="open-series" data-id="${esc(s.id)}">Ver serie</button>
+        </div>
+      </div></div>`;
+  } else {
+    html += '<h1>Biblioteca</h1>';
+  }
+
+  if (stats.total) {
+    html += `<div class="stats">
+      <div><strong>${stats.total}</strong><span>leídos</span></div>
+      <div><strong>${stats.thisMonth}</strong><span>este mes</span></div>
+      <div><strong>${stats.upToDate}</strong><span>${stats.upToDate === 1 ? 'serie al día' : 'series al día'}</span></div></div>`;
+  }
+
+  if (cont.length) {
+    html += `<h2>Continuar leyendo</h2><div class="rail">${cont.map(({ series, issue }) =>
+      `<button class="up" data-action="open-issue" data-issue="${esc(issueKey(series, issue))}">
+        ${cover(issue.img || series.img, series.name + ' #' + issue.n, series.color)}
+        <span class="n">${esc(series.name)}</span><span class="mu blk">Siguiente: #${esc(issue.n)}</span></button>`).join('')}</div>`;
+  }
+
+  html += `<div class="seg" role="tablist" style="margin-top:${cont.length ? 4 : 22}px">
       <button role="tab" data-action="lib-view" data-view="series" aria-selected="${ui.libView === 'series'}" class="${ui.libView === 'series' ? 'on' : ''}">Series (${state.series.length})</button>
       <button role="tab" data-action="lib-view" data-view="buy" aria-selected="${ui.libView === 'buy'}" class="${ui.libView === 'buy' ? 'on' : ''}">Por comprar (${buy.length})</button>
     </div>`;
 
   if (ui.libView === 'buy') {
     return html + (buy.length
-      ? `<p class="mu" style="margin-bottom:6px">Números ya publicados que aún no tienes.</p>${buy.map(issueRow).join('')}`
-      : '<p class="mu">Lo tienes todo al día. 🎉</p>');
+      ? `<p class="mu" style="margin-bottom:4px">Números ya publicados que aún no tienes.</p>${buy.map(issueRow).join('')}`
+      : '<div class="empty"><span class="bubble big">¡Al día!</span><p class="mu">Tienes todos los números publicados.</p></div>');
   }
 
   const filters = { all: 'Todas', follow: 'Siguiendo', paused: 'Pausadas' };
@@ -361,14 +496,17 @@ function renderShelf() {
   </div>`;
 
   const list = sortedSeries();
-  if (!list.length) return html + '<p class="mu">No hay series en este filtro.</p>';
+  if (!list.length) return html + '<p class="mu">No hay series con este filtro.</p>';
   return html + `<div class="shelf">${list.map(s => {
     const st = seriesStats(s);
-    const pill = st.next && s.follow ? `<em class="pill">Sale ${issueDate(st.next)}</em>` : '';
-    const sub = `${st.read} de ${st.released} leídos${st.upcoming ? ` · ${st.upcoming} por salir` : ''}`;
-    return `<button class="bk${s.follow ? '' : ' paused'}" data-action="open-series" data-id="${esc(s.id)}">
-      ${cover(s.img, s.name, s.color, pill)}
-      <span class="t">${esc(s.name)}</span><span class="mu blk">${sub}${s.follow ? '' : ' · pausada'}</span>
+    const bubble = st.next && s.follow ? `<span class="bubble">${countdown(st.next, true)}</span>` : '';
+    const sub = s.follow
+      ? `${st.read} de ${st.released} leídos`
+      : `Pausada, ${st.read} de ${st.released} leídos`;
+    const vt = String(s.id) === String(ui.lastOpened) ? 'hero-cover' : '';
+    return `<button class="bk${s.follow ? '' : ' paused'}" style="--c:${esc(s.color)}" data-action="open-series" data-id="${esc(s.id)}">
+      ${cover(s.img, s.name, s.color, bubble, { vt })}
+      <span class="t">${esc(s.name)}</span><span class="mu blk">${sub}</span>
       <span class="pg"><i style="width:${(st.progress * 100).toFixed(1)}%"></i></span></button>`;
   }).join('')}</div>`;
 }
@@ -377,31 +515,44 @@ function renderSeriesDetail(s) {
   const st = seriesStats(s);
   const issues = s.issues.slice().sort((a, b) => byNumber(b, a));
   const tile = i => {
+    const key = issueKey(s, i);
     const pill = i.read ? '<em class="pill ok">Leído</em>' : i.own ? '<em class="pill">Tengo</em>' : '';
     const label = `#${i.n}, ${i.read ? 'leído' : i.own ? 'lo tienes' : 'no lo tienes'}`;
-    return `<button class="is${i.own ? '' : ' miss'}" data-action="issue-tile" data-issue="${esc(issueKey(s, i))}" aria-label="${esc(label)}">
-      ${cover(i.img, s.name + ' #' + i.n, s.color, pill)}<span class="n">#${esc(i.n)}</span><span class="mu blk">${issueDate(i)}</span></button>`;
+    return `<button class="is${i.own ? '' : ' miss'}" data-action="issue-tile" data-issue="${esc(key)}" aria-label="${esc(label)}">
+      ${cover(i.img, s.name + ' #' + i.n, s.color, pill, { pop: ui.pop === key })}<span class="n">#${esc(i.n)}</span><span class="mu blk">${issueDate(i)}</span></button>`;
   };
-  return `<button class="back" data-action="back">‹ Biblioteca</button>
-    <div class="hero">${cover(s.img, s.name, s.color)}<div>
-      <h1 style="font-size:1.5rem;margin:0">${esc(s.name)}</h1>
-      <p class="mu">${s.year ? esc(s.year) + ' · ' : ''}${st.own} obtenidos · ${st.read} leídos de ${st.released}${st.upcoming ? ` · ${st.upcoming} por salir` : ''}</p>
+  const facts = [
+    s.year ? `Desde ${esc(s.year)}.` : '',
+    `Tienes ${st.own} y has leído ${st.read} de ${st.released}.`,
+  ].join(' ');
+  const c = esc(s.color);
+  return `<div class="series" style="--c:${c};--acc:${c}">${backdrop(s.img, s.color)}
+    <button class="back" data-action="back"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>Biblioteca</button>
+    <div class="hero">
+      ${cover(s.img, s.name, s.color, '', { vt: 'hero-cover' })}
+      <h1>${esc(s.name)}</h1>
+      <p class="mu">${facts}</p>
+      <span class="pg"><i style="width:${(st.progress * 100).toFixed(1)}%"></i></span>
+      ${st.next && s.follow ? `<span class="bubble big">${countdown(st.next)} el #${esc(st.next.n)}</span>` : ''}
       <button class="switch" role="switch" aria-checked="${!!s.follow}" data-action="toggle-follow"><span class="tr"></span>Seguir novedades</button>
-    </div></div>
-    <div class="row" style="margin:12px 0 16px">
+    </div>
+    <div class="actions">
       <button class="btn" data-action="refresh-series">Actualizar</button>
       <button class="btn ${ui.quick ? 'on' : ''}" data-action="toggle-quick" aria-pressed="${ui.quick}">Modo rápido</button>
       <button class="btn" data-action="remove-series">Quitar</button>
     </div>
-    ${s.truncated ? '<p class="mu warn" style="margin-bottom:12px">Esta serie es muy larga y no se han cargado todos sus números.</p>' : ''}
-    ${ui.quick ? '<p class="quickhint">Modo rápido: toca una portada para pasar de “—” a “Tengo”, a “Leído” y vuelta a empezar.</p>' : ''}
-    ${issues.length ? `<div class="issues">${issues.map(tile).join('')}</div>` : '<p class="mu">Sin números cargados. Pulsa Actualizar.</p>'}`;
+    ${s.truncated ? '<p class="mu warn" style="margin-bottom:14px">Esta serie es muy larga y no se han cargado todos sus números.</p>' : ''}
+    ${ui.quick ? '<p class="quickhint">Modo rápido: cada toque en una portada pasa de nada a «Tengo», luego a «Leído» y vuelta a empezar.</p>' : ''}
+    ${issues.length ? `<div class="issues">${issues.map(tile).join('')}</div>` : '<p class="mu">Sin números cargados. Pulsa Actualizar.</p>'}
+  </div>`;
 }
 
 function issueRow({ series, issue }) {
+  const future = issue.date && issue.date > today();
+  const status = future ? countdown(issue) : issue.read ? 'Leído' : issue.own ? 'Lo tienes' : 'Pendiente';
   return `<button class="li" data-action="open-issue" data-issue="${esc(issueKey(series, issue))}">
     ${cover(issue.img || series.img, '#' + issue.n, series.color)}
-    <span><span class="t">${esc(series.name)} #${esc(issue.n)}</span><span class="mu blk">${issue.read ? 'Leído' : issue.own ? 'Lo tienes' : 'Pendiente'}</span></span>
+    <span><span class="t">${esc(series.name)} #${esc(issue.n)}</span><span class="mu blk">${status}</span></span>
     <span class="r mu">${issueDate(issue)}</span></button>`;
 }
 
@@ -429,9 +580,9 @@ function renderCalendar() {
   $('#rail').innerHTML = upcoming.length
     ? upcoming.slice(0, 12).map(({ series, issue }) =>
       `<button class="up" data-action="open-issue" data-issue="${esc(issueKey(series, issue))}">
-        ${cover(issue.img || series.img, series.name + ' #' + issue.n, series.color, `<em class="pill">${issueDate(issue)}</em>`)}
-        <span class="n">${esc(series.name)} #${esc(issue.n)}</span></button>`).join('')
-    : '<p class="mu" style="padding:0 16px 8px">No hay lanzamientos próximos.</p>';
+        ${cover(issue.img || series.img, series.name + ' #' + issue.n, series.color, `<span class="bubble">${countdown(issue, true)}</span>`)}
+        <span class="n">${esc(series.name)} #${esc(issue.n)}</span><span class="mu blk">${issueDate(issue)}</span></button>`).join('')
+    : '<p class="mu" style="padding:0 0 8px">No hay lanzamientos próximos en las series que sigues.</p>';
 
   const title = first.toLocaleDateString('es-ES', { month: 'long', year: 'numeric' });
   $('#month-title').textContent = title.charAt(0).toUpperCase() + title.slice(1);
@@ -464,23 +615,40 @@ function renderSheet() {
   const found = findIssue(ui.sheet);
   if (!found) {
     ui.sheet = null;
-    el.hidden = true;
-    el.innerHTML = '';
     document.body.classList.remove('lock');
+    if (el.hidden || !el.innerHTML || reduceMotion.matches) {
+      el.hidden = true;
+      el.innerHTML = '';
+      return;
+    }
+    if (el.classList.contains('closing')) return;
+    el.classList.add('closing');                    // animación de salida
+    clearTimeout(renderSheet.timer);
+    renderSheet.timer = setTimeout(() => {
+      el.classList.remove('closing');
+      if (!ui.sheet) { el.hidden = true; el.innerHTML = ''; }
+    }, 220);
     return;
   }
+  clearTimeout(renderSheet.timer);
+  el.classList.remove('closing');
   const { series: s, issue: i } = found;
-  const wasOpen = !el.hidden;
+  const wasOpen = !el.hidden && !!el.querySelector('.sh');
+  const still = wasOpen ? ' still' : '';            // sin repetir la subida al repintar
+  const c = esc(s.color);
+  const future = i.date && i.date > today();
   el.hidden = false;
   document.body.classList.add('lock');
-  el.innerHTML = `<div class="bd" data-action="sheet-close"></div>
-    <div class="sh" role="dialog" aria-modal="true" aria-label="${esc(s.name)} #${esc(i.n)}">
+  el.innerHTML = `<div class="bd${still}" data-action="sheet-close"></div>
+    <div class="sh${still}" role="dialog" aria-modal="true" aria-label="${esc(s.name)} #${esc(i.n)}" style="--c:${c};--acc:${c}">
+      <span class="glow" aria-hidden="true"></span>
       ${cover(i.img || s.img, s.name + ' #' + i.n, s.color)}
       <div>
         <div><h3>${esc(s.name)} #${esc(i.n)}</h3>
-          <p class="mu">${i.date ? issueDate(i, true) + (i.approx ? ' (aprox.)' : '') : 'Sin fecha'}</p></div>
-        <button class="btn ${i.own ? 'on' : ''}" data-action="sheet-toggle" data-field="own" aria-pressed="${i.own}">Lo tengo</button>
-        <button class="btn ${i.read ? 'on' : ''}" data-action="sheet-toggle" data-field="read" aria-pressed="${i.read}">Leído</button>
+          <p class="mu" style="margin-top:4px">${i.date ? cap(fmtDay(i.date)) + (i.approx ? ', fecha aproximada' : '') : 'Sin fecha'}</p></div>
+        ${future ? `<span class="bubble" style="align-self:flex-start">${countdown(i)}</span>` : ''}
+        <button class="btn ${i.own ? 'on' : ''}${ui.pop === 'own' ? ' pop' : ''}" data-action="sheet-toggle" data-field="own" aria-pressed="${i.own}">Lo tengo</button>
+        <button class="btn ${i.read ? 'on' : ''}${ui.pop === 'read' ? ' pop' : ''}" data-action="sheet-toggle" data-field="read" aria-pressed="${i.read}">Leído</button>
         <div class="bulk">
           <p class="mu">Todo hasta el #${esc(i.n)}:</p>
           <div class="row">
@@ -497,19 +665,25 @@ function renderSheet() {
 /** Aplica un estado a un número respetando que leído ⇒ lo tienes. */
 function setIssue(issue, field, value) {
   issue[field] = value;
-  if (field === 'read' && value) issue.own = true;
-  if (field === 'own' && !value) issue.read = false;
+  if (field === 'read') {
+    if (value) { issue.own = true; issue.readAt = issue.readAt || Date.now(); }
+    else delete issue.readAt;
+  }
+  if (field === 'own' && !value) { issue.read = false; delete issue.readAt; }
 }
 
 function snapshotIssues(series) {
-  return series.issues.map(i => ({ id: i.id, own: i.own, read: i.read }));
+  return series.issues.map(i => ({ id: i.id, own: i.own, read: i.read, readAt: i.readAt }));
 }
 
 function restoreIssues(series, snap) {
   const byId = new Map(snap.map(x => [String(x.id), x]));
   series.issues.forEach(i => {
     const x = byId.get(String(i.id));
-    if (x) { i.own = x.own; i.read = x.read; }
+    if (!x) return;
+    i.own = x.own;
+    i.read = x.read;
+    if (x.readAt) i.readAt = x.readAt; else delete i.readAt;
   });
 }
 
@@ -684,7 +858,11 @@ async function persistStorage() {
    Acciones (delegación de eventos)
    ============================================================ */
 const actions = {
-  'open-series': el => navigate({ openId: el.dataset.id, sheet: null }),
+  'open-series': el => {
+    const from = el.querySelector('.cv') || (el.closest('.feat') && el.closest('.feat').querySelector('.cv'));
+    navigate({ openId: el.dataset.id, sheet: null }, from);
+  },
+  'go-add': () => navigate({ tab: 'add', openId: null, sheet: null }),
   'back': () => goBack('series'),
   'lib-view': el => { ui.libView = el.dataset.view; renderLibrary(); },
   'filter': el => { state.filter = el.dataset.filter; saveState(); renderLibrary(); },
@@ -694,11 +872,13 @@ const actions = {
     const found = findIssue(el.dataset.issue);
     if (!found) return;
     const i = found.issue;
-    if (i.read) { i.own = false; i.read = false; }   // leído → nada
-    else if (i.own) i.read = true;                   // tengo → leído
-    else i.own = true;                               // nada → tengo
+    if (i.read) setIssue(i, 'own', false);           // leído → nada
+    else if (i.own) setIssue(i, 'read', true);       // tengo → leído
+    else setIssue(i, 'own', true);                   // nada → tengo
     saveState();
+    ui.pop = el.dataset.issue;
     renderLibrary();
+    ui.pop = null;
     restoreFocus(el.dataset.issue);
   },
   'toggle-follow': () => {
@@ -737,7 +917,9 @@ const actions = {
     const { issue } = findIssue(ui.sheet);
     setIssue(issue, el.dataset.field, !issue[el.dataset.field]);
     saveState();
+    ui.pop = el.dataset.field;
     render();
+    ui.pop = null;
   },
   'sheet-bulk': el => {
     const { series, issue } = findIssue(ui.sheet);
@@ -786,7 +968,7 @@ document.addEventListener('load', e => {
 
 // Si una portada no carga, se quita y queda el fondo de color con el título.
 document.addEventListener('error', e => {
-  if (e.target.tagName === 'IMG' && e.target.closest('.cv')) e.target.remove();
+  if (e.target.tagName === 'IMG' && e.target.closest('.cv, .backdrop')) e.target.remove();
 }, true);
 
 $('#prev').addEventListener('click', () => {
