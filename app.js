@@ -10,7 +10,7 @@ const MAX_PAGES = 50;                          // páginas de Metron por serie
 const AUTO_REFRESH_MS = 12 * 60 * 60 * 1000;   // auto-actualizar series con más de 12 h
 const FETCH_TIMEOUT_MS = 15000;
 const PARALLEL_REFRESHES = 3;
-const TABS = ['lib', 'cal', 'add', 'set'];
+const TABS = ['lib', 'miss', 'cal', 'add', 'set'];
 const SORTS = {
   next: 'Próximo lanzamiento',
   unread: 'Pendientes de leer',
@@ -27,7 +27,6 @@ const ui = {
   tab: 'lib',
   openId: null,           // serie abierta en la biblioteca
   sheet: null,            // "serieId:numeroId" de la hoja inferior
-  libView: 'series',      // 'series' | 'buy'
   quick: false,           // modo rápido en la ficha de serie
   month: { y: now.getFullYear(), m: now.getMonth() },
   selectedDay: null,
@@ -181,18 +180,40 @@ function toast(text, action) {
    ============================================================ */
 const apiBase = () => state.api.replace(/\/+$/, '');
 
+/** Error con un código para saber de dónde viene el fallo (http, 'net', 'timeout'...). */
+class ApiError extends Error {
+  constructor(message, code) { super(message); this.code = code; }
+}
+
+/** Explica en lenguaje claro qué significa cada código de error de Metron/Worker. */
+function httpReason(status) {
+  const known = {
+    400: 'Metron no entendió la petición',
+    401: 'Metron rechaza el token. Revísalo en el Worker de Cloudflare',
+    403: 'Metron rechaza el token o ha bloqueado el acceso. Revísalo en el Worker',
+    404: 'Metron ya no encuentra esta serie (puede haberse borrado o fusionado con otra)',
+    429: 'Metron ha cortado por hacer demasiadas peticiones seguidas. Espera unos minutos y reintenta',
+  };
+  const text = known[status] || (status >= 500
+    ? 'Fallo en el servidor de Metron o en el Worker. Suele ser temporal'
+    : 'Respuesta inesperada del servidor');
+  return `${text} (error ${status})`;
+}
+
 async function api(path, base = apiBase()) {
-  if (!base) throw new Error('Falta la URL del Worker en Ajustes');
+  if (!base) throw new ApiError('Falta la URL del Worker en Ajustes', 'config');
+  if (!navigator.onLine) throw new ApiError('El móvil no tiene conexión a internet', 'offline');
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {
     const res = await fetch(base + path, { signal: ctrl.signal });
-    if (!res.ok) throw new Error(`Error ${res.status} al consultar Metron`);
+    if (!res.ok) throw new ApiError(httpReason(res.status), res.status);
     return await res.json();
   } catch (e) {
-    if (e.name === 'AbortError') throw new Error('El Worker tarda demasiado en responder');
-    if (e instanceof TypeError) throw new Error('No se pudo conectar con el Worker');
-    if (e instanceof SyntaxError) throw new Error('El Worker devolvió una respuesta no válida');
+    if (e instanceof ApiError) throw e;
+    if (e.name === 'AbortError') throw new ApiError(`Metron no respondió en ${FETCH_TIMEOUT_MS / 1000} s (suele estar saturado)`, 'timeout');
+    if (e instanceof TypeError) throw new ApiError('No se pudo contactar con el Worker: conexión inestable, Worker caído o URL incorrecta', 'net');
+    if (e instanceof SyntaxError) throw new ApiError('El Worker devolvió una respuesta que no se puede leer', 'bad');
     throw e;
   } finally {
     clearTimeout(timer);
@@ -217,7 +238,16 @@ async function fetchAllPages(path) {
 }
 
 async function refreshSeries(series) {
-  const { items, truncated } = await fetchAllPages(`/series/${series.id}/issue_list/`);
+  let result;
+  try {
+    result = await fetchAllPages(`/series/${series.id}/issue_list/`);
+  } catch (e) {
+    // Se guarda el motivo para enseñarlo en la Biblioteca.
+    series.err = { msg: e.message, code: e.code || '', at: Date.now() };
+    throw e;
+  }
+  delete series.err;
+  const { items, truncated } = result;
   const previous = new Map(series.issues.map(i => [String(i.id), i]));
   const fresh = items.map(it => {
     const prev = previous.get(String(it.id));
@@ -244,10 +274,20 @@ async function refreshSeries(series) {
 async function refreshMany(list) {
   const errors = [];
   let index = 0;
+  let stop = null;   // si Metron corta o no hay red, no se siguen gastando peticiones
   async function worker() {
     while (index < list.length) {
       const series = list[index++];
-      try { await refreshSeries(series); } catch (e) { errors.push(e); }
+      if (stop) {
+        series.err = { msg: 'No se llegó a intentar: ' + stop, code: 'skip', at: Date.now() };
+        errors.push(series.err);
+        continue;
+      }
+      try { await refreshSeries(series); } catch (e) {
+        errors.push(e);
+        if (e.code === 429) stop = 'Metron ya había cortado por exceso de peticiones';
+        else if (e.code === 'offline' || e.code === 'config') stop = e.message.charAt(0).toLowerCase() + e.message.slice(1);
+      }
     }
   }
   await Promise.all(Array.from({ length: Math.min(PARALLEL_REFRESHES, list.length) }, worker));
@@ -255,23 +295,40 @@ async function refreshMany(list) {
   return errors;
 }
 
-async function refreshAll(quiet) {
+/** Series seguidas cuya última actualización falló. */
+const failedSeries = () => state.series.filter(s => s.follow && s.err);
+
+async function refreshAll(quiet, onlyFailed) {
   if (ui.refreshing) return;
-  const list = state.series.filter(s => s.follow && (!quiet || Date.now() - (s.synced || 0) >= AUTO_REFRESH_MS));
+  const list = state.series.filter(s => s.follow && (onlyFailed
+    ? s.err
+    : !quiet || s.err || Date.now() - (s.synced || 0) >= AUTO_REFRESH_MS));
   if (!list.length) {
     if (!quiet) toast('No hay series seguidas que actualizar');
     return;
   }
   ui.refreshing = true;
-  renderSettings();
+  render();
   const errors = await refreshMany(list);
   ui.refreshing = false;
   render();
   const truncated = list.filter(s => s.truncated).length;
-  if (errors.length === list.length) toast('No se pudo actualizar: ' + errors[0].message);
-  else if (errors.length) toast(`No se pudieron actualizar ${errors.length} de ${list.length} series`);
+  if (errors.length) {
+    const n = errors.length;
+    toast(n === 1 ? '1 serie no se pudo actualizar. Tienes el motivo en Biblioteca'
+      : `${n} de ${list.length} series no se pudieron actualizar. Tienes los motivos en Biblioteca`);
+  }
   else if (truncated) toast(`${truncated} serie(s) tienen tantos números que no se cargaron todos`);
-  else if (!quiet) toast('Fechas actualizadas');
+  else if (!quiet) toast(onlyFailed ? 'Todas las series se han actualizado' : 'Fechas actualizadas');
+}
+
+/** Hace cuánto pasó algo, en corto: «hace 5 min», «hace 3 h», «hace 2 d». */
+function ago(ts) {
+  const min = Math.round((Date.now() - ts) / 6e4);
+  if (min < 1) return 'ahora mismo';
+  if (min < 60) return `hace ${min} min`;
+  if (min < 1440) return `hace ${Math.round(min / 60)} h`;
+  return `hace ${Math.round(min / 1440)} d`;
 }
 
 /* ============================================================
@@ -380,6 +437,51 @@ function toBuy() {
   return out.sort((a, b) => byDate(b.issue, a.issue));
 }
 
+/** Pestaña «Faltan»: lo ya publicado que no tienes, agrupado por serie. */
+function renderMissing() {
+  const el = $('#v-miss');
+  const buy = toBuy();
+  if (!buy.length) {
+    el.innerHTML = `<h1>Te faltan</h1><div class="empty"><span class="bubble big">¡Al día!</span>
+      <p class="mu">Tienes todos los números publicados de tus series.</p></div>`;
+    return;
+  }
+  // toBuy() ya viene del más reciente al más antiguo: el primer número de cada serie marca su orden.
+  const groups = new Map();
+  buy.forEach(({ series, issue }) => {
+    if (!groups.has(series)) groups.set(series, []);
+    groups.get(series).push(issue);
+  });
+  const intro = buy.length === 1 ? '1 número ya publicado que aún no tienes.' : `${buy.length} números ya publicados que aún no tienes.`;
+  el.innerHTML = `<h1>Te faltan</h1><p class="mu" style="margin:-12px 0 20px">${intro}</p>` +
+    [...groups].map(([s, list]) => `<div class="grp" style="--c:${esc(s.color)}">
+      <button class="grp-h" data-action="open-series" data-id="${esc(s.id)}"><span class="t">${esc(s.name)}</span>
+        <span class="mu">${list.length === 1 ? '1 número' : list.length + ' números'}${s.follow ? '' : ' · pausada'}</span></button>
+      ${list.sort(byNumber).map(issue => {
+        const key = issueKey(s, issue);
+        return `<div class="mrow"><button class="li" data-action="open-issue" data-issue="${esc(key)}">
+          ${cover(issue.img || s.img, '#' + issue.n, s.color)}
+          <span><span class="t">#${esc(issue.n)}</span><span class="mu blk">Salió ${issueDate(issue, true)}</span></span></button>
+          <button class="btn sm" data-action="have" data-issue="${esc(key)}">Lo tengo</button></div>`;
+      }).join('')}</div>`).join('');
+}
+
+/** Aviso con las series que no se han podido actualizar y el porqué. */
+function renderFailures() {
+  const bad = failedSeries();
+  if (!bad.length) return '';
+  const title = bad.length === 1 ? '1 serie no se ha podido actualizar' : `${bad.length} series no se han podido actualizar`;
+  const busy = ui.refreshing ? ' disabled' : '';
+  return `<details class="alert"><summary><span class="alert-i" aria-hidden="true">!</span>${title}</summary>
+    ${bad.map(s => `<div class="alert-row"><div>
+        <span class="t">${esc(s.name)}</span>
+        <p>${esc(s.err.msg)}</p>
+        <span class="mu blk">Falló ${ago(s.err.at)}${s.synced ? ' · última vez bien ' + ago(s.synced) : ''}</span></div>
+      <button class="btn sm" data-action="retry" data-id="${esc(s.id)}"${busy}>Reintentar</button></div>`).join('')}
+    ${bad.length > 1 ? `<button class="btn sm" data-action="retry" data-id="all"${busy}>${ui.refreshing ? 'Reintentando…' : 'Reintentar todas'}</button>` : ''}
+  </details>`;
+}
+
 function renderLibrary() {
   const el = $('#v-lib');
   const series = ui.openId && findSeries(ui.openId);
@@ -439,7 +541,6 @@ function renderShelf() {
       <p class="mu" style="margin-bottom:18px">Busca una serie para seguir sus lanzamientos y marcar lo que lees.</p>
       <button class="btn pri" data-action="go-add">Buscar series</button></div>`;
   }
-  const buy = toBuy();
   const feat = featuredRelease();
   const stats = readingStats();
   const cont = continueReading();
@@ -462,6 +563,8 @@ function renderShelf() {
     html += '<h1>Biblioteca</h1>';
   }
 
+  html += renderFailures();
+
   if (stats.total) {
     html += `<div class="stats">
       <div><strong>${stats.total}</strong><span>leídos</span></div>
@@ -476,16 +579,7 @@ function renderShelf() {
         <span class="n">${esc(series.name)}</span><span class="mu blk">Siguiente: #${esc(issue.n)}</span></button>`).join('')}</div>`;
   }
 
-  html += `<div class="seg" role="tablist" style="margin-top:${cont.length ? 4 : 22}px">
-      <button role="tab" data-action="lib-view" data-view="series" aria-selected="${ui.libView === 'series'}" class="${ui.libView === 'series' ? 'on' : ''}">Series (${state.series.length})</button>
-      <button role="tab" data-action="lib-view" data-view="buy" aria-selected="${ui.libView === 'buy'}" class="${ui.libView === 'buy' ? 'on' : ''}">Por comprar (${buy.length})</button>
-    </div>`;
-
-  if (ui.libView === 'buy') {
-    return html + (buy.length
-      ? `<p class="mu" style="margin-bottom:4px">Números ya publicados que aún no tienes.</p>${buy.map(issueRow).join('')}`
-      : '<div class="empty"><span class="bubble big">¡Al día!</span><p class="mu">Tienes todos los números publicados.</p></div>');
-  }
+  html += `<h2 style="margin-top:${cont.length ? 4 : 22}px">Series (${state.series.length})</h2>`;
 
   const filters = { all: 'Todas', follow: 'Siguiendo', paused: 'Pausadas' };
   html += `<div class="tools">
@@ -499,7 +593,8 @@ function renderShelf() {
   if (!list.length) return html + '<p class="mu">No hay series con este filtro.</p>';
   return html + `<div class="shelf">${list.map(s => {
     const st = seriesStats(s);
-    const bubble = st.next && s.follow ? `<span class="bubble">${countdown(st.next, true)}</span>` : '';
+    const bubble = (st.next && s.follow ? `<span class="bubble">${countdown(st.next, true)}</span>` : '')
+      + (s.follow && s.err ? '<span class="err-dot" title="No se pudo actualizar">!</span>' : '');
     const sub = s.follow
       ? `${st.read} de ${st.released} leídos`
       : `Pausada, ${st.read} de ${st.released} leídos`;
@@ -541,6 +636,8 @@ function renderSeriesDetail(s) {
       <button class="btn ${ui.quick ? 'on' : ''}" data-action="toggle-quick" aria-pressed="${ui.quick}">Modo rápido</button>
       <button class="btn" data-action="remove-series">Quitar</button>
     </div>
+    ${s.err ? `<div class="alert open"><span class="t">No se pudo actualizar</span><p>${esc(s.err.msg)}</p>
+      <span class="mu blk">Falló ${ago(s.err.at)}${s.synced ? ' · última vez bien ' + ago(s.synced) : ''}</span></div>` : ''}
     ${s.truncated ? '<p class="mu warn" style="margin-bottom:14px">Esta serie es muy larga y no se han cargado todos sus números.</p>' : ''}
     ${ui.quick ? '<p class="quickhint">Modo rápido: cada toque en una portada pasa de nada a «Tengo», luego a «Leído» y vuelta a empezar.</p>' : ''}
     ${issues.length ? `<div class="issues">${issues.map(tile).join('')}</div>` : '<p class="mu">Sin números cargados. Pulsa Actualizar.</p>'}
@@ -841,7 +938,6 @@ async function followResult(btn) {
   persistStorage();
   toast(series.truncated ? 'Serie añadida (es muy larga: faltan números)' : 'Serie añadida');
   renderSearch();
-  ui.libView = 'series';
   navigate({ tab: 'lib', openId: series.id, sheet: null });
 }
 
@@ -864,7 +960,32 @@ const actions = {
   },
   'go-add': () => navigate({ tab: 'add', openId: null, sheet: null }),
   'back': () => goBack('series'),
-  'lib-view': el => { ui.libView = el.dataset.view; renderLibrary(); },
+  'have': el => {
+    const found = findIssue(el.dataset.issue);
+    if (!found) return;
+    const { series, issue } = found;
+    setIssue(issue, 'own', true);
+    saveState();
+    render();
+    toast(`${series.name} #${issue.n}: lo tienes`, {
+      label: 'Deshacer', run: () => { setIssue(issue, 'own', false); saveState(); render(); },
+    });
+  },
+  'retry': async el => {
+    if (el.dataset.id === 'all') { await refreshAll(false, true); return; }
+    const s = findSeries(el.dataset.id);
+    if (!s || ui.refreshing) return;
+    el.disabled = true;
+    el.textContent = 'Reintentando…';
+    try {
+      await refreshSeries(s);
+      toast(`${s.name} actualizada`);
+    } catch (e) {
+      toast('Sigue fallando: ' + e.message);
+    }
+    saveState();
+    render();
+  },
   'filter': el => { state.filter = el.dataset.filter; saveState(); renderLibrary(); },
   'open-issue': el => navigate({ sheet: el.dataset.issue }),
   'issue-tile': el => {
@@ -894,11 +1015,11 @@ const actions = {
     el.textContent = 'Actualizando…';
     try {
       await refreshSeries(s);
-      saveState();
       toast(s.truncated ? 'Actualizada (faltan números: serie muy larga)' : 'Serie actualizada');
     } catch (e) {
       toast(e.message);
     }
+    saveState();
     render();
   },
   'remove-series': () => {
@@ -1017,7 +1138,12 @@ function render() {
   });
   // Solo se pinta la pestaña visible (menos trabajo y sin recrear portadas ocultas).
   if (ui.tab === 'lib') renderLibrary();
+  if (ui.tab === 'miss') renderMissing();
   if (ui.tab === 'cal') renderCalendar();
+  const missing = toBuy().length;
+  const badge = $('#miss-badge');
+  badge.hidden = !missing;
+  badge.textContent = missing > 99 ? '99+' : missing;
   renderSheet();
   renderSettings();
 }

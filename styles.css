@@ -220,3 +220,31 @@ nav svg{width:22px;height:22px;flex:none;fill:none;stroke:currentColor;stroke-wi
   *,*::before,*::after{animation:none!important;transition:none!important}
   ::view-transition-group(*),::view-transition-old(*),::view-transition-new(*){animation:none!important}
 }
+
+/* ---------- Pestaña «Faltan» ---------- */
+nav button{position:relative}
+.nb{position:absolute;top:5px;right:calc(50% - 22px);min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#FF5C6C;color:#fff;font:700 .66rem/18px var(--text);text-align:center;box-shadow:0 0 0 2px rgba(22,23,33,.9)}
+nav button.on .nb{position:static;margin-left:-2px;box-shadow:none}
+.grp{background:var(--glass);border:1px solid var(--line);border-radius:20px;padding:4px 14px;margin-bottom:14px;position:relative;overflow:hidden}
+.grp::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--c)}
+.grp-h{display:flex;align-items:baseline;justify-content:space-between;gap:10px;width:100%;padding:12px 0 6px}
+.grp-h .mu{flex:none;font-size:.78rem}
+.mrow{display:flex;align-items:center;gap:10px;border-top:1px solid var(--line)}
+.mrow .li{flex:1;min-width:0;border-bottom:0}
+.mrow .btn{flex:none}
+
+/* ---------- Series que no se han podido actualizar ---------- */
+.alert{background:color-mix(in srgb,var(--warn) 12%,transparent);border:1px solid color-mix(in srgb,var(--warn) 40%,transparent);border-radius:18px;padding:12px 14px;margin:0 0 20px}
+.alert summary{display:flex;align-items:center;gap:10px;font-weight:600;color:var(--warn);cursor:pointer;min-height:28px;list-style:none}
+.alert summary::-webkit-details-marker{display:none}
+.alert summary::after{content:"Ver";margin-left:auto;font-size:.8rem;opacity:.8}
+.alert[open] summary::after{content:"Ocultar"}
+.alert-i{width:22px;height:22px;flex:none;border-radius:50%;background:var(--warn);color:var(--bg);font:800 .8rem/22px var(--display);text-align:center}
+.alert-row{display:flex;gap:12px;align-items:center;padding:12px 0;border-top:1px solid color-mix(in srgb,var(--warn) 25%,transparent)}
+.alert-row:first-of-type{margin-top:10px}
+.alert-row>div{flex:1;min-width:0}
+.alert p{font-size:.88rem;margin:3px 0}
+.alert>.btn{margin-top:6px}
+.alert.open .t{color:var(--warn)}
+.series .alert{text-align:left}
+.err-dot{position:absolute;right:7px;top:7px;width:22px;height:22px;border-radius:50%;background:var(--warn);color:var(--bg);font:800 .8rem/22px var(--display);text-align:center;box-shadow:0 0 0 2px var(--bg);z-index:1}
