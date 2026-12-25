@@ -7,9 +7,19 @@ const STORAGE_KEY = 'comics-pwa-v1';           // no cambiar: es donde ya están
 const DATA_VERSION = 2;
 const COLORS = ['#FFD23F', '#FF6B9A', '#4FE0C0', '#6FA2FF', '#B48CFF', '#FF9A4D'];
 const MAX_PAGES = 50;                          // páginas de Metron por serie
-const AUTO_REFRESH_MS = 12 * 60 * 60 * 1000;   // auto-actualizar series con más de 12 h
+const AUTO_REFRESH_MS = 24 * 60 * 60 * 1000;   // auto-actualizar series activas una vez al día
+const DORMANT_REFRESH_MS = 7 * AUTO_REFRESH_MS; // series sin números nuevos: una vez por semana
+const DORMANT_AFTER_DAYS = 180;                // sin nada nuevo en este tiempo = serie parada
 const FETCH_TIMEOUT_MS = 15000;
 const PARALLEL_REFRESHES = 3;
+// Metron garantiza 20 peticiones por minuto (a veces deja más) y 5.000 al día.
+const QUOTA_KEY = 'comics-pwa-cuota';
+const QUOTA_WINDOW_MS = 62 * 1000;             // un minuto y un margen
+const QUOTA_MAX = 20;
+const QUOTA_MAX_AUTO = 16;                     // deja hueco para buscar o añadir mientras se actualiza
+const QUOTA_RETRIES = 2;                       // reintentos tras un corte de Metron (429)
+const LONG_WAIT_MS = 2 * 60 * 1000;            // esperas mayores no se hacen en silencio
+const LONG_PAUSE_MS = 15 * 60 * 1000;          // pausa si Metron sigue cortando tras los reintentos
 const TABS = ['lib', 'miss', 'cal', 'add', 'set'];
 const SORTS = {
   next: 'Próximo lanzamiento',
@@ -33,6 +43,8 @@ const ui = {
   libScroll: 0,
   searchResults: [],
   refreshing: false,
+  progress: null,         // { done, total } mientras se actualizan varias series
+  unpainted: false,       // hay series actualizadas que aún no se han pintado
   lastOpened: null,       // última serie abierta (para la animación de vuelta)
   pop: null,              // elemento que debe rebotar en el próximo pintado
 };
@@ -192,7 +204,7 @@ function httpReason(status) {
     401: 'Metron rechaza el token. Revísalo en el Worker de Cloudflare',
     403: 'Metron rechaza el token o ha bloqueado el acceso. Revísalo en el Worker',
     404: 'Metron ya no encuentra esta serie (puede haberse borrado o fusionado con otra)',
-    429: 'Metron ha cortado por hacer demasiadas peticiones seguidas. Espera unos minutos y reintenta',
+    429: 'Metron ha cortado por hacer demasiadas peticiones. La app lo reintentará sola en unos minutos',
   };
   const text = known[status] || (status >= 500
     ? 'Fallo en el servidor de Metron o en el Worker. Suele ser temporal'
@@ -200,14 +212,86 @@ function httpReason(status) {
   return `${text} (error ${status})`;
 }
 
-async function api(path, base = apiBase()) {
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Peticiones del último minuto y pausa pedida por Metron. Se guarda para que recargar no lo ponga a cero. */
+function loadQuota() {
+  let q = null;
+  try { q = JSON.parse(localStorage.getItem(QUOTA_KEY)); } catch (e) { /* se empieza de cero */ }
+  const t = Date.now();
+  return {
+    hits: (q && Array.isArray(q.hits) ? q.hits : []).filter(h => h <= t && t - h < QUOTA_WINDOW_MS),
+    until: (q && q.until) || 0,
+  };
+}
+
+function saveQuota(q) {
+  try { localStorage.setItem(QUOTA_KEY, JSON.stringify(q)); } catch (e) { /* sin espacio: solo se pierde el ritmo */ }
+}
+
+function pauseQuota(ms) {
+  const q = loadQuota();
+  q.until = Math.max(q.until, Date.now() + ms);
+  saveQuota(q);
+}
+
+/** Espera a que haya hueco en el cupo de Metron y lo reserva. `auto`: petición que no ha pedido el usuario. */
+async function takeTurn(auto) {
+  const max = auto ? QUOTA_MAX_AUTO : QUOTA_MAX;
+  let warned = false;
+  for (;;) {
+    const q = loadQuota();
+    const t = Date.now();
+    const paused = q.until - t;
+    if (paused > LONG_WAIT_MS) {
+      const at = new Date(q.until).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+      throw new ApiError(`Metron ha agotado el cupo de peticiones. Se podrá seguir a partir de las ${at}`, 429);
+    }
+    const full = q.hits.length >= max ? q.hits[q.hits.length - max] + QUOTA_WINDOW_MS - t : 0;
+    const wait = Math.max(paused, full);
+    if (wait <= 0) {
+      q.hits.push(t);
+      saveQuota(q);
+      return;
+    }
+    if (auto && ui.unpainted) render();             // se aprovecha la espera para enseñar lo ya actualizado
+    if (!auto && !warned && wait > 2000) {
+      warned = true;
+      toast(`Metron limita las peticiones por minuto. Sigo solo en ${Math.ceil(wait / 1000)} s`);
+    }
+    await sleep(wait + 50);
+  }
+}
+
+/** Pide datos a Metron respetando su cupo; si aun así corta, espera y reintenta sin molestar. */
+async function api(path, base = apiBase(), auto = false) {
+  for (let attempt = 0; ; attempt++) {
+    if (base) await takeTurn(auto);
+    try {
+      return await request(path, base);
+    } catch (e) {
+      if (e.code !== 429) throw e;
+      const last = attempt >= QUOTA_RETRIES;
+      pauseQuota(e.retryAfter || (last ? LONG_PAUSE_MS : QUOTA_WINDOW_MS));
+      if (last) throw e;
+    }
+  }
+}
+
+async function request(path, base) {
   if (!base) throw new ApiError('Falta la URL del Worker en Ajustes', 'config');
   if (!navigator.onLine) throw new ApiError('El móvil no tiene conexión a internet', 'offline');
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {
     const res = await fetch(base + path, { signal: ctrl.signal });
-    if (!res.ok) throw new ApiError(httpReason(res.status), res.status);
+    if (!res.ok) {
+      const err = new ApiError(httpReason(res.status), res.status);
+      // Solo se puede leer si el Worker deja pasar la cabecera; si no, se usa una espera fija.
+      const secs = Number(res.headers.get('Retry-After'));
+      if (secs > 0) err.retryAfter = (secs + 1) * 1000;
+      throw err;
+    }
     return await res.json();
   } catch (e) {
     if (e instanceof ApiError) throw e;
@@ -220,11 +304,11 @@ async function api(path, base = apiBase()) {
   }
 }
 
-async function fetchAllPages(path) {
+async function fetchAllPages(path, auto) {
   let items = [];
   let pages = 0;
   while (path && pages < MAX_PAGES) {
-    const data = await api(path);
+    const data = await api(path, undefined, auto);
     items = items.concat(data.results || []);
     pages++;
     if (data.next) {
@@ -237,10 +321,10 @@ async function fetchAllPages(path) {
   return { items, truncated: !!path };
 }
 
-async function refreshSeries(series) {
+async function refreshSeries(series, auto = false) {
   let result;
   try {
-    result = await fetchAllPages(`/series/${series.id}/issue_list/`);
+    result = await fetchAllPages(`/series/${series.id}/issue_list/`, auto);
   } catch (e) {
     // Se guarda el motivo para enseñarlo en la Biblioteca.
     series.err = { msg: e.message, code: e.code || '', at: Date.now() };
@@ -271,28 +355,73 @@ async function refreshSeries(series) {
   series.synced = Date.now();
 }
 
+/** Fallos pasajeros: merece la pena otro intento al final de la cola. */
+const isTransient = code => code === 'timeout' || code === 'net' || code >= 500;
+
 async function refreshMany(list) {
   const errors = [];
-  let index = 0;
+  const queue = list.slice();
+  const retried = new Set();
   let stop = null;   // si Metron corta o no hay red, no se siguen gastando peticiones
+  ui.progress = { done: 0, total: list.length };
+  paintProgress();
   async function worker() {
-    while (index < list.length) {
-      const series = list[index++];
-      if (stop) {
-        series.err = { msg: 'No se llegó a intentar: ' + stop, code: 'skip', at: Date.now() };
-        errors.push(series.err);
-        continue;
+    while (queue.length) {
+      const series = queue.shift();
+      // La cola puede durar minutos: la serie puede haberse quitado o pausado mientras tanto.
+      if (state.series.includes(series) && series.follow) {
+        if (stop) {
+          series.err = { msg: 'No se llegó a intentar: ' + stop, code: 'skip', at: Date.now() };
+          errors.push(series.err);
+        } else {
+          try {
+            await refreshSeries(series, true);
+            ui.unpainted = true;
+          } catch (e) {
+            if (isTransient(e.code) && !retried.has(series)) {
+              retried.add(series);
+              queue.push(series);
+              continue;
+            }
+            errors.push(e);
+            if (e.code === 429) stop = 'Metron ya había cortado por exceso de peticiones';
+            else if (e.code === 'offline' || e.code === 'config') stop = e.message.charAt(0).toLowerCase() + e.message.slice(1);
+          }
+          saveState();                                // si se cierra la app, la próxima vez sigue por donde iba
+        }
       }
-      try { await refreshSeries(series); } catch (e) {
-        errors.push(e);
-        if (e.code === 429) stop = 'Metron ya había cortado por exceso de peticiones';
-        else if (e.code === 'offline' || e.code === 'config') stop = e.message.charAt(0).toLowerCase() + e.message.slice(1);
-      }
+      ui.progress.done++;
+      paintProgress();
     }
   }
   await Promise.all(Array.from({ length: Math.min(PARALLEL_REFRESHES, list.length) }, worker));
+  ui.progress = null;
   saveState();
   return errors;
+}
+
+/** ¿Toca actualizar esta serie sola? Las paradas se miran menos y las que fallaron, cuanto antes. */
+function isStale(series) {
+  const since = ts => Date.now() - (ts || 0);
+  if (series.err) return series.err.code !== 404 || since(series.err.at) >= AUTO_REFRESH_MS;
+  const newest = series.issues.reduce((max, i) => (i.date > max ? i.date : max), '');
+  const dormant = newest && daysUntil(newest) < -DORMANT_AFTER_DAYS;
+  return since(series.synced) >= (dormant ? DORMANT_REFRESH_MS : AUTO_REFRESH_MS);
+}
+
+const progressText = () => (ui.progress ? `Actualizando ${ui.progress.done} de ${ui.progress.total}…` : 'Actualizando…');
+
+/** Cambia solo el texto del progreso, sin repintar la pantalla. */
+function paintProgress() {
+  document.querySelectorAll('[data-progress]').forEach(el => { el.textContent = progressText(); });
+  if (ui.refreshing) $('#refresh-all').textContent = progressText();
+}
+
+/** Si Metron ha impuesto una pausa larga, la actualización se reanuda sola al terminar. */
+function resumeAfterPause() {
+  clearTimeout(resumeAfterPause.timer);
+  const wait = loadQuota().until - Date.now();
+  if (wait > 0) resumeAfterPause.timer = setTimeout(() => refreshAll(true), Math.min(wait + 1000, AUTO_REFRESH_MS));
 }
 
 /** Series seguidas cuya última actualización falló. */
@@ -300,9 +429,13 @@ const failedSeries = () => state.series.filter(s => s.follow && s.err);
 
 async function refreshAll(quiet, onlyFailed) {
   if (ui.refreshing) return;
+  if (quiet) {
+    if (!state.api || !navigator.onLine) return;     // al volver la conexión se intenta otra vez
+    if (loadQuota().until - Date.now() > LONG_WAIT_MS) { resumeAfterPause(); return; }
+  }
   const list = state.series.filter(s => s.follow && (onlyFailed
     ? s.err
-    : !quiet || s.err || Date.now() - (s.synced || 0) >= AUTO_REFRESH_MS));
+    : !quiet || isStale(s)));
   if (!list.length) {
     if (!quiet) toast('No hay series seguidas que actualizar');
     return;
@@ -311,6 +444,7 @@ async function refreshAll(quiet, onlyFailed) {
   render();
   const errors = await refreshMany(list);
   ui.refreshing = false;
+  if (errors.some(e => e.code === 429)) resumeAfterPause();
   render();
   const truncated = list.filter(s => s.truncated).length;
   if (errors.length) {
@@ -563,6 +697,7 @@ function renderShelf() {
     html += '<h1>Biblioteca</h1>';
   }
 
+  if (ui.refreshing) html += `<p class="mu" style="margin:0 0 16px" data-progress>${progressText()}</p>`;
   html += renderFailures();
 
   if (stats.total) {
@@ -794,7 +929,7 @@ function renderSettings() {
   $('#backup-info').textContent = info + (renderSettings.persisted === false ? ' El navegador podría borrar los datos si se queda sin espacio.' : '');
   const btn = $('#refresh-all');
   btn.disabled = ui.refreshing;
-  btn.textContent = ui.refreshing ? 'Actualizando…' : 'Actualizar todo';
+  btn.textContent = ui.refreshing ? progressText() : 'Actualizar todo';
 }
 
 function exportBackup() {
@@ -1130,6 +1265,7 @@ $('#wipe').addEventListener('click', () => {
    Render general y arranque
    ============================================================ */
 function render() {
+  ui.unpainted = false;
   TABS.forEach(t => ($('#v-' + t).hidden = t !== ui.tab));
   document.querySelectorAll('nav [data-tab]').forEach(b => {
     const on = b.dataset.tab === ui.tab;
@@ -1152,6 +1288,9 @@ $('#api').value = state.api;
 if (!state.api) ui.tab = 'set';
 history.replaceState(navSnapshot(), '');
 render();
-if (state.api) refreshAll(true);
+refreshAll(true);
+// Al volver a la app o recuperar la conexión se actualiza lo que toque, sin recargar.
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAll(true); });
+window.addEventListener('online', () => refreshAll(true));
 if (state.series.length) persistStorage();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
