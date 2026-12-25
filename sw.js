@@ -1,5 +1,5 @@
 // Sube la versión cada vez que cambies algún archivo de la app.
-const CACHE = 'comics-pwa-v6';
+const CACHE = 'comics-pwa-v7';
 const FILES = [
   './', './index.html', './styles.css', './app.js', './manifest.webmanifest',
   './icon-192.png', './icon-512.png', './icon-maskable-512.png', './apple-touch-icon.png',
