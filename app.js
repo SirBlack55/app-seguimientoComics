@@ -41,6 +41,7 @@ const ui = {
   month: { y: now.getFullYear(), m: now.getMonth() },
   selectedDay: null,
   libScroll: 0,
+  lib: { q: '' },         // texto del buscador de la biblioteca
   searchResults: [],
   refreshing: false,
   progress: null,         // { done, total } mientras se actualizan varias series
@@ -620,6 +621,7 @@ function navigate(changes, fromCover) {
   const big = 'tab' in changes || 'openId' in changes;
   const apply = () => {
     if ('openId' in changes || 'tab' in changes) { ui.picker = null; ui.edit = null; }
+    if ('tab' in changes) ui.lib.q = '';       // al abrir una serie y volver, la búsqueda se conserva
     if (changes.openId && !ui.openId) ui.libScroll = window.scrollY;
     if (changes.openId) ui.lastOpened = changes.openId;
     Object.assign(ui, changes);
@@ -679,10 +681,25 @@ function restoreFocus(key) {
 /* ============================================================
    Biblioteca
    ============================================================ */
+/** Sin tildes, mayúsculas ni signos: «Spider-Man: Año Uno» → «spider man ano uno». */
+const plain = v => String(v).normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+/** Fichas cuyo nombre (o el de alguna de sus series) contiene todas las palabras escritas. */
+function matchUnits(list, q) {
+  const words = plain(q).split(' ');
+  return list.filter(u => {
+    const names = [u.name, ...u.series.map(s => s.name + ' ' + (s.year || ''))].map(plain);
+    const joined = names.map(n => n.replace(/ /g, ''));          // «spiderman» encuentra «Spider-Man»
+    return words.every(w => names.some(n => n.includes(w)) || (w.length > 3 && joined.some(n => n.includes(w))));
+  });
+}
+
+/** Fichas en el orden elegido. Al buscar se mira en toda la biblioteca, sin aplicar el filtro. */
 function sortedUnits() {
   let list = allUnits();
-  if (state.filter === 'follow') list = list.filter(s => s.follow);
-  if (state.filter === 'paused') list = list.filter(s => !s.follow);
+  if (plain(ui.lib.q)) list = matchUnits(list, ui.lib.q);
+  else if (state.filter === 'follow') list = list.filter(s => s.follow);
+  else if (state.filter === 'paused') list = list.filter(s => !s.follow);
   const name = (a, b) => a.name.localeCompare(b.name, 'es');
   const stats = new Map(list.map(s => [s, seriesStats(s)]));
   switch (state.sort) {
@@ -758,15 +775,12 @@ function renderFailures() {
 function renderLibrary() {
   const el = $('#v-lib');
   const unit = findUnit(ui.openId);
-  if (!unit) {
-    ui.openId = null;
-    el.innerHTML = renderShelf();
-    return;
-  }
+  if (!unit) ui.openId = null;
   // Una actualización en segundo plano puede repintar mientras se escribe: se conserva el cursor.
   const typing = el.contains(document.activeElement) && document.activeElement.dataset.bind;
   const caret = typing && document.activeElement.selectionStart;
-  el.innerHTML = renderSeriesDetail(unit);
+  el.innerHTML = unit ? renderSeriesDetail(unit) : renderShelf();
+  if (!unit) paintShelf();
   const input = typing && el.querySelector(`[data-bind="${typing}"]`);
   if (input) {
     input.focus({ preventScroll: true });
@@ -825,13 +839,17 @@ function renderShelf() {
   const feat = featuredRelease();
   const stats = readingStats();
   const cont = continueReading();
+  // Al buscar, .home se oculta y los resultados quedan justo debajo del campo.
+  const finder = `<div class="find"><input type="text" id="lib-q" data-bind="lib.q" value="${esc(ui.lib.q)}" placeholder="Buscar en tu biblioteca"
+    aria-label="Buscar en tu biblioteca" enterkeyhint="search" autocomplete="off" autocorrect="off" spellcheck="false">
+    <button data-action="clear-find" aria-label="Borrar búsqueda" hidden>×</button></div>`;
   let html = '';
 
   if (feat) {
     const { series: s, issue: i } = feat;
     const img = i.img || s.img;
-    html += `<div class="feat-wrap">${backdrop(img, s.color)}<h1>Biblioteca</h1>
-      <div class="feat" style="--c:${esc(s.color)}">
+    html += `<div class="feat-wrap">${backdrop(img, s.color)}<h1>Biblioteca</h1>${finder}
+      <div class="feat home" style="--c:${esc(s.color)}">
         <button class="feat-cover" data-action="open-series" data-id="${esc(s.id)}" aria-label="Ver ${esc(s.name)}">${cover(img, s.name + ' #' + i.n, s.color)}</button>
         <div class="feat-info">
           <span class="bubble big">${countdown(i)}</span>
@@ -841,8 +859,9 @@ function renderShelf() {
         </div>
       </div></div>`;
   } else {
-    html += '<h1>Biblioteca</h1>';
+    html += '<h1>Biblioteca</h1>' + finder;
   }
+  html += '<div class="home">';
 
   if (ui.refreshing) html += `<p class="mu" style="margin:0 0 16px" data-progress>${progressText()}</p>`;
   html += renderFailures();
@@ -861,19 +880,35 @@ function renderShelf() {
         <span class="n">${esc(unit.name)}</span><span class="mu blk">Siguiente: ${esc(label)}</span></button>`).join('')}</div>`;
   }
 
-  html += `<h2 style="margin-top:${cont.length ? 4 : 22}px">Series (${allUnits().length})</h2>`;
+  html += `</div><h2 id="shelf-title" aria-live="polite" style="margin-top:${cont.length ? 4 : 22}px"></h2>`;
 
   const filters = { all: 'Todas', follow: 'Siguiendo', paused: 'Pausadas' };
-  html += `<div class="tools">
+  html += `<div class="tools home">
     ${Object.entries(filters).map(([k, v]) =>
       `<button class="chip ${state.filter === k ? 'on' : ''}" data-action="filter" data-filter="${k}" aria-pressed="${state.filter === k}">${v}</button>`).join('')}
     <select id="sort" aria-label="Ordenar">${Object.entries(SORTS).map(([k, v]) =>
       `<option value="${k}" ${state.sort === k ? 'selected' : ''}>${v}</option>`).join('')}</select>
   </div>`;
 
+  return html + '<div id="shelf"></div>';
+}
+
+/** Pinta solo la lista de series: al escribir en el buscador, el campo no se toca y el teclado no se cierra. */
+function paintShelf() {
+  if (!$('#shelf')) return;                    // biblioteca vacía
+  const searching = !!plain(ui.lib.q);
   const list = sortedUnits();
-  if (!list.length) return html + '<p class="mu">No hay series con este filtro.</p>';
-  return html + `<div class="shelf">${list.map(s => {
+  $('#v-lib').querySelectorAll('.home').forEach(x => (x.hidden = searching));
+  $('[data-action="clear-find"]').hidden = !ui.lib.q;
+  $('#shelf-title').textContent = searching ? `Resultados (${list.length})` : `Series (${allUnits().length})`;
+  $('#shelf').innerHTML = list.length ? shelfGrid(list)
+    : searching ? `<p class="mu" style="margin-bottom:14px">No tienes ninguna serie que coincida con «${esc(ui.lib.q.trim())}».</p>
+      <button class="btn" data-action="find-new">Buscarla para añadir</button>`
+      : '<p class="mu">No hay series con este filtro.</p>';
+}
+
+function shelfGrid(list) {
+  return `<div class="shelf">${list.map(s => {
     const st = seriesStats(s);
     const bubble = (st.next && s.follow ? `<span class="bubble">${countdown(st.next, true)}</span>` : '')
       + (s.series.some(x => x.follow && x.err) ? '<span class="err-dot" title="No se pudo actualizar">!</span>' : '');
@@ -1420,6 +1455,12 @@ const actions = {
     if (unit) navigate({ openId: unit.id, sheet: null }, from);
   },
   'go-add': () => navigate({ tab: 'add', openId: null, sheet: null }),
+  'clear-find': () => { ui.lib.q = ''; $('#lib-q').value = ''; paintShelf(); $('#lib-q').focus(); },
+  'find-new': () => {
+    $('#q').value = ui.lib.q.trim();
+    navigate({ tab: 'add', openId: null, sheet: null });
+    search();
+  },
   'back': () => goBack('series'),
   'have': el => {
     const found = findIssue(el.dataset.issue);
@@ -1602,10 +1643,12 @@ document.addEventListener('change', e => {
 document.addEventListener('input', e => {
   const [obj, key] = (e.target.dataset.bind || '').split('.');
   if (key && ui[obj]) ui[obj][key] = e.target.value;
+  if (e.target.id === 'lib-q') paintShelf();
 });
 
 document.addEventListener('keydown', e => {
   if (e.key === 'Enter' && e.target.dataset.bind === 'picker.q') searchSpecials();
+  if (e.key === 'Enter' && e.target.id === 'lib-q') e.target.blur();     // cierra el teclado del móvil
   if (e.key === 'Escape' && ui.sheet) goBack('sheet');
 });
 
