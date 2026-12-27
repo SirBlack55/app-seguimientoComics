@@ -46,11 +46,15 @@ const ui = {
   progress: null,         // { done, total } mientras se actualizan varias series
   unpainted: false,       // hay series actualizadas que aún no se han pintado
   lastOpened: null,       // última serie abierta (para la animación de vuelta)
+  picked: new Set(),      // resultados de búsqueda marcados para juntar en un evento
+  draft: null,            // { name, total } del evento que se está creando
+  picker: null,           // { q, results, found, busy } al añadir especiales a una ficha
+  edit: null,             // { name, total } al editar una ficha agrupada
   pop: null,              // elemento que debe rebotar en el próximo pintado
 };
 
 function defaultState() {
-  return { api: '', v: DATA_VERSION, series: [], sort: 'next', filter: 'all', lastExport: 0 };
+  return { api: '', v: DATA_VERSION, series: [], groups: [], sort: 'next', filter: 'all', lastExport: 0 };
 }
 
 function loadState() {
@@ -68,7 +72,36 @@ function normalizeState(raw) {
   s.series = s.series
     .filter(x => x && x.id != null)
     .map(x => ({ follow: true, issues: [], img: '', synced: 0, ...x, issues: Array.isArray(x.issues) ? x.issues : [] }));
+  s.groups = normalizeGroups(s.groups, s.series);
   return s;
+}
+
+/** Quita de los grupos las series que ya no existen o están repetidas, y los grupos que ya no juntan nada. */
+function normalizeGroups(groups, series) {
+  const ids = new Map(series.map(x => [String(x.id), x.id]));
+  const taken = new Set();
+  return (Array.isArray(groups) ? groups : [])
+    .filter(g => g && g.id != null && Array.isArray(g.members))
+    .map(g => {
+      const members = g.members.map(String).filter(id => ids.has(id) && !taken.has(id) && taken.add(id)).map(id => ids.get(id));
+      return {
+        ...g,
+        name: String(g.name || 'Evento'),
+        members,
+        main: members.some(id => String(id) === String(g.main)) ? g.main : null,
+        total: toTotal(g.total),
+        q: String(g.q || ''),
+        seen: Array.isArray(g.seen) ? g.seen.map(String) : [],
+        sugg: Array.isArray(g.sugg) ? g.sugg.filter(r => r && r.id != null) : [],
+      };
+    })
+    .filter(g => g.members.length > (g.main != null ? 1 : 0));
+}
+
+/** Total de números escrito por el usuario; 0 si no lo sabe. */
+function toTotal(v) {
+  const n = Math.floor(Number(v));
+  return n > 0 && n < 10000 ? n : 0;
 }
 
 function saveState() {
@@ -142,6 +175,98 @@ function seriesStats(series) {
     next: nextOut,
     progress: released.length ? Math.min(1, read / released.length) : 0,
   };
+}
+
+/* ============================================================
+   Fichas: una serie suelta, o varias juntas (evento, o serie con sus especiales)
+   Cada serie se sigue guardando y actualizando por separado; el grupo solo las enseña juntas.
+   ============================================================ */
+const findGroup = id => state.groups.find(g => String(g.id) === String(id));
+const groupOf = seriesId => state.groups.find(g => g.members.some(m => String(m) === String(seriesId)));
+
+/** Nombre sin el año ni el volumen: «Fantastic Four: Incursions (2027) vol. 1» → «Fantastic Four: Incursions». */
+const baseName = name => String(name).replace(/ vol\. \d+$/, '').replace(/ \(\d{4}\)$/, '');
+
+function seriesUnit(s) {
+  return {
+    id: s.id, name: s.name, color: s.color, img: s.img, follow: s.follow, year: s.year,
+    group: null, main: s, series: [s], issues: s.issues, total: 0,
+    entries: s.issues.slice().sort(byNumber).map(issue => ({ series: s, issue })),
+  };
+}
+
+function groupUnit(g) {
+  const series = g.members.map(findSeries).filter(Boolean);
+  const main = g.main != null ? findSeries(g.main) : null;
+  // Por fecha de salida; lo que aún no tiene fecha va al final.
+  const entries = series.flatMap(s => s.issues.map(issue => ({ series: s, issue })))
+    .sort((a, b) => (a.issue.date || '9999').localeCompare(b.issue.date || '9999')
+      || (b.series === main) - (a.series === main) || byNumber(a.issue, b.issue));
+  const withCover = entries.find(e => e.issue.img);
+  return {
+    id: g.id, name: g.name, group: g, main, series, entries,
+    color: (main || series[0]).color,
+    img: (main && main.img) || (withCover ? withCover.issue.img : ''),
+    follow: series.some(s => s.follow),
+    year: main ? main.year : '',
+    issues: entries.map(e => e.issue),
+    total: g.total >= entries.length ? g.total : 0,
+  };
+}
+
+/** Ficha por id de grupo o de serie (si la serie está en un grupo, la del grupo). */
+function findUnit(id) {
+  if (id == null) return null;
+  const g = findGroup(id) || groupOf(id);
+  if (g) return groupUnit(g);
+  const s = findSeries(id);
+  return s ? seriesUnit(s) : null;
+}
+
+/** Todas las fichas; un grupo ocupa el sitio de la última serie que se le añadió. */
+function allUnits() {
+  const last = new Map();
+  state.series.forEach(s => { const g = groupOf(s.id); if (g) last.set(g, s); });
+  return state.series.flatMap(s => {
+    const g = groupOf(s.id);
+    if (!g) return [seriesUnit(s)];
+    return last.get(g) === s ? [groupUnit(g)] : [];
+  });
+}
+
+/** «#5» en su propia serie; el nombre del especial dentro de un grupo. */
+function entryLabel(unit, { series, issue }) {
+  if (!unit.group || series === unit.main) return '#' + issue.n;
+  return baseName(series.name) + (series.issues.length > 1 ? ' #' + issue.n : '');
+}
+
+/** Saca una serie de su grupo sin perder nada; si ya no queda nada que juntar, el grupo desaparece. */
+function separate(group, seriesId) {
+  group.members = group.members.filter(m => String(m) !== String(seriesId));
+  group.seen = [...new Set([...group.seen, String(seriesId)])];       // no volver a proponerla
+  state.groups = normalizeGroups(state.groups, state.series);
+}
+
+/** Si la ficha abierta ha cambiado de id (al agrupar o separar), se sigue en la misma pantalla. */
+function moveOpenTo(id) {
+  ui.openId = id;
+  ui.lastOpened = id;
+  history.replaceState(navSnapshot(), '');
+}
+
+const searchPath = q => '/series/?name=' + encodeURIComponent(q);
+
+/** Busca especiales nuevos que encajen con el grupo. Solo propone: nunca los añade por su cuenta. */
+async function checkGroup(g, auto) {
+  if (!g.q) return;
+  const data = await api(searchPath(g.q), undefined, auto);
+  g.checked = Date.now();
+  if (data.next) return;                            // búsqueda demasiado amplia para fiarse
+  const since = Math.min(...g.members.map(findSeries).map(s => Number(s && s.year) || Infinity));
+  const known = new Set([...g.seen, ...g.members.map(String)]);
+  g.sugg = (data.results || [])
+    .filter(r => !known.has(String(r.id)) && !groupOf(r.id) && !(r.year_began < since))
+    .map(({ id, name, series, volume, year_began, issue_count }) => ({ id, name, series, volume, year_began, issue_count }));
 }
 
 function pickColor() {
@@ -436,13 +561,22 @@ async function refreshAll(quiet, onlyFailed) {
   const list = state.series.filter(s => s.follow && (onlyFailed
     ? s.err
     : !quiet || isStale(s)));
-  if (!list.length) {
+  const groups = onlyFailed ? [] : state.groups.filter(g => g.q && groupUnit(g).follow
+    && (!quiet || Date.now() - (g.checked || 0) >= AUTO_REFRESH_MS));
+  if (!list.length && !groups.length) {
     if (!quiet) toast('No hay series seguidas que actualizar');
     return;
   }
   ui.refreshing = true;
   render();
-  const errors = await refreshMany(list);
+  const errors = list.length ? await refreshMany(list) : [];
+  if (!errors.some(e => [429, 'offline', 'config', 'skip'].includes(e.code))) {
+    for (const g of groups) {
+      if (!state.groups.includes(g)) continue;      // se ha deshecho mientras tanto
+      try { await checkGroup(g, true); } catch (e) { break; }   // no es urgente: se mirará la próxima vez
+    }
+    saveState();
+  }
   ui.refreshing = false;
   if (errors.some(e => e.code === 429)) resumeAfterPause();
   render();
@@ -485,6 +619,7 @@ function clearCoverNames() {
 function navigate(changes, fromCover) {
   const big = 'tab' in changes || 'openId' in changes;
   const apply = () => {
+    if ('openId' in changes || 'tab' in changes) { ui.picker = null; ui.edit = null; }
     if (changes.openId && !ui.openId) ui.libScroll = window.scrollY;
     if (changes.openId) ui.lastOpened = changes.openId;
     Object.assign(ui, changes);
@@ -502,7 +637,7 @@ window.addEventListener('popstate', e => {
   const st = e.state || {};
   const next = {
     tab: TABS.includes(st.tab) ? st.tab : 'lib',
-    openId: st.openId && findSeries(st.openId) ? st.openId : null,
+    openId: st.openId && findUnit(st.openId) ? findUnit(st.openId).id : null,
     sheet: st.sheet && findIssue(st.sheet) ? st.sheet : null,
   };
   const wasOpen = ui.openId;
@@ -510,6 +645,7 @@ window.addEventListener('popstate', e => {
   const big = next.tab !== ui.tab || String(next.openId) !== String(ui.openId);
   const apply = () => {
     Object.assign(ui, next);
+    if (big) { ui.picker = null; ui.edit = null; }
     if (!ui.openId) ui.quick = false;
     render();
     if (wasOpen && !ui.openId) window.scrollTo(0, ui.libScroll);
@@ -543,8 +679,8 @@ function restoreFocus(key) {
 /* ============================================================
    Biblioteca
    ============================================================ */
-function sortedSeries() {
-  let list = state.series.slice();
+function sortedUnits() {
+  let list = allUnits();
   if (state.filter === 'follow') list = list.filter(s => s.follow);
   if (state.filter === 'paused') list = list.filter(s => !s.follow);
   const name = (a, b) => a.name.localeCompare(b.name, 'es');
@@ -582,20 +718,23 @@ function renderMissing() {
   }
   // toBuy() ya viene del más reciente al más antiguo: el primer número de cada serie marca su orden.
   const groups = new Map();
+  const units = new Map(allUnits().flatMap(u => u.series.map(s => [s, u])));
   buy.forEach(({ series, issue }) => {
-    if (!groups.has(series)) groups.set(series, []);
-    groups.get(series).push(issue);
+    const unit = units.get(series);
+    if (!groups.has(unit)) groups.set(unit, new Set());
+    groups.get(unit).add(issue);
   });
   const intro = buy.length === 1 ? '1 número ya publicado que aún no tienes.' : `${buy.length} números ya publicados que aún no tienes.`;
   el.innerHTML = `<h1>Te faltan</h1><p class="mu" style="margin:-12px 0 20px">${intro}</p>` +
-    [...groups].map(([s, list]) => `<div class="grp" style="--c:${esc(s.color)}">
-      <button class="grp-h" data-action="open-series" data-id="${esc(s.id)}"><span class="t">${esc(s.name)}</span>
-        <span class="mu">${list.length === 1 ? '1 número' : list.length + ' números'}${s.follow ? '' : ' · pausada'}</span></button>
-      ${list.sort(byNumber).map(issue => {
+    [...groups].map(([u, list]) => `<div class="grp" style="--c:${esc(u.color)}">
+      <button class="grp-h" data-action="open-series" data-id="${esc(u.id)}"><span class="t">${esc(u.name)}</span>
+        <span class="mu">${list.size === 1 ? '1 número' : list.size + ' números'}${u.follow ? '' : ' · pausada'}</span></button>
+      ${u.entries.filter(e => list.has(e.issue)).map(e => {
+        const { series: s, issue } = e;
         const key = issueKey(s, issue);
         return `<div class="mrow"><button class="li" data-action="open-issue" data-issue="${esc(key)}">
           ${cover(issue.img || s.img, '#' + issue.n, s.color)}
-          <span><span class="t">#${esc(issue.n)}</span><span class="mu blk">Salió ${issueDate(issue, true)}</span></span></button>
+          <span><span class="t">${esc(entryLabel(u, e))}</span><span class="mu blk">Salió ${issueDate(issue, true)}</span></span></button>
           <button class="btn sm" data-action="have" data-issue="${esc(key)}">Lo tengo</button></div>`;
       }).join('')}</div>`).join('');
 }
@@ -618,13 +757,21 @@ function renderFailures() {
 
 function renderLibrary() {
   const el = $('#v-lib');
-  const series = ui.openId && findSeries(ui.openId);
-  if (!series) {
+  const unit = findUnit(ui.openId);
+  if (!unit) {
     ui.openId = null;
     el.innerHTML = renderShelf();
     return;
   }
-  el.innerHTML = renderSeriesDetail(series);
+  // Una actualización en segundo plano puede repintar mientras se escribe: se conserva el cursor.
+  const typing = el.contains(document.activeElement) && document.activeElement.dataset.bind;
+  const caret = typing && document.activeElement.selectionStart;
+  el.innerHTML = renderSeriesDetail(unit);
+  const input = typing && el.querySelector(`[data-bind="${typing}"]`);
+  if (input) {
+    input.focus({ preventScroll: true });
+    if (caret != null) input.setSelectionRange(caret, caret);
+  }
 }
 
 /** El próximo número que sale entre las series que sigues. */
@@ -643,15 +790,15 @@ function featuredRelease() {
 /** Series empezadas con el siguiente número publicado por leer, las más recientes primero. */
 function continueReading() {
   const out = [];
-  state.series.forEach(series => {
-    const read = series.issues.filter(i => i.read);
+  allUnits().forEach(unit => {
+    const read = unit.issues.filter(i => i.read);
     if (!read.length) return;
-    const released = series.issues.filter(i => isReleased(i)).sort(byNumber);
+    const released = unit.entries.filter(e => isReleased(e.issue));
     let lastRead = -1;
-    released.forEach((i, k) => { if (i.read) lastRead = k; });
-    const next = released.slice(lastRead + 1).find(i => !i.read) || released.find(i => !i.read);
+    released.forEach((e, k) => { if (e.issue.read) lastRead = k; });
+    const next = released.slice(lastRead + 1).find(e => !e.issue.read) || released.find(e => !e.issue.read);
     if (!next) return;
-    out.push({ series, issue: next, last: Math.max(0, ...read.map(i => i.readAt || 0)) });
+    out.push({ unit, ...next, label: entryLabel(unit, next), last: Math.max(0, ...read.map(i => i.readAt || 0)) });
   });
   return out.sort((a, b) => b.last - a.last);
 }
@@ -659,7 +806,7 @@ function continueReading() {
 function readingStats() {
   const month = today().slice(0, 7);
   let total = 0, thisMonth = 0, upToDate = 0;
-  state.series.forEach(s => {
+  allUnits().forEach(s => {
     const st = seriesStats(s);
     total += st.read;
     if (st.released && !st.unread) upToDate++;
@@ -708,13 +855,13 @@ function renderShelf() {
   }
 
   if (cont.length) {
-    html += `<h2>Continuar leyendo</h2><div class="rail">${cont.map(({ series, issue }) =>
+    html += `<h2>Continuar leyendo</h2><div class="rail">${cont.map(({ unit, series, issue, label }) =>
       `<button class="up" data-action="open-issue" data-issue="${esc(issueKey(series, issue))}">
         ${cover(issue.img || series.img, series.name + ' #' + issue.n, series.color)}
-        <span class="n">${esc(series.name)}</span><span class="mu blk">Siguiente: #${esc(issue.n)}</span></button>`).join('')}</div>`;
+        <span class="n">${esc(unit.name)}</span><span class="mu blk">Siguiente: ${esc(label)}</span></button>`).join('')}</div>`;
   }
 
-  html += `<h2 style="margin-top:${cont.length ? 4 : 22}px">Series (${state.series.length})</h2>`;
+  html += `<h2 style="margin-top:${cont.length ? 4 : 22}px">Series (${allUnits().length})</h2>`;
 
   const filters = { all: 'Todas', follow: 'Siguiendo', paused: 'Pausadas' };
   html += `<div class="tools">
@@ -724,12 +871,12 @@ function renderShelf() {
       `<option value="${k}" ${state.sort === k ? 'selected' : ''}>${v}</option>`).join('')}</select>
   </div>`;
 
-  const list = sortedSeries();
+  const list = sortedUnits();
   if (!list.length) return html + '<p class="mu">No hay series con este filtro.</p>';
   return html + `<div class="shelf">${list.map(s => {
     const st = seriesStats(s);
     const bubble = (st.next && s.follow ? `<span class="bubble">${countdown(st.next, true)}</span>` : '')
-      + (s.follow && s.err ? '<span class="err-dot" title="No se pudo actualizar">!</span>' : '');
+      + (s.series.some(x => x.follow && x.err) ? '<span class="err-dot" title="No se pudo actualizar">!</span>' : '');
     const sub = s.follow
       ? `${st.read} de ${st.released} leídos`
       : `Pausada, ${st.read} de ${st.released} leídos`;
@@ -737,24 +884,83 @@ function renderShelf() {
     return `<button class="bk${s.follow ? '' : ' paused'}" style="--c:${esc(s.color)}" data-action="open-series" data-id="${esc(s.id)}">
       ${cover(s.img, s.name, s.color, bubble, { vt })}
       <span class="t">${esc(s.name)}</span><span class="mu blk">${sub}</span>
+      ${s.total > st.released ? `<span class="mu blk">${st.released} de ${s.total} publicados</span>` : ''}
+      ${s.group && s.group.sugg.length ? '<span class="mu blk warn">Posible especial nuevo</span>' : ''}
       <span class="pg"><i style="width:${(st.progress * 100).toFixed(1)}%"></i></span></button>`;
   }).join('')}</div>`;
 }
 
+const resultName = r => r.series || r.name;
+const resultMeta = r => [r.volume ? 'Vol. ' + r.volume : '', r.year_began || '',
+  r.issue_count ? (r.issue_count === 1 ? '1 número' : r.issue_count + ' números') : ''].filter(Boolean).join(' · ');
+
+/** Especiales que han aparecido en Metron y podrían ser de esta ficha. */
+function renderSuggestions(u) {
+  if (!u.group || !u.group.sugg.length) return '';
+  return `<div class="panel left"><b>¿Van en esta ficha?</b>
+    <p class="mu">Han aparecido en Metron con un nombre parecido.</p>
+    ${u.group.sugg.map(r => `<div class="pick"><div><span class="t">${esc(resultName(r))}</span><span class="mu blk">${esc(resultMeta(r))}</span></div>
+      <button class="btn sm" data-action="add-special" data-id="${esc(r.id)}">Añadir</button>
+      <button class="btn sm" data-action="skip-special" data-id="${esc(r.id)}">No</button></div>`).join('')}</div>`;
+}
+
+/** Buscador de especiales para añadirlos a la ficha abierta. */
+function renderPicker(u) {
+  const p = ui.picker;
+  if (!p) return '';
+  let body = '';
+  if (p.busy) body = '<p class="mu">Buscando…</p>';
+  else if (p.results) {
+    const list = p.results.filter(r => !u.series.some(s => String(s.id) === String(r.id)));
+    body = list.map(r => {
+      const other = groupOf(r.id);
+      const meta = resultMeta(r) + (other ? ` · ya está en ${other.name}` : findSeries(r.id) ? ' · ya la sigues' : '');
+      return `<div class="pick"><div><span class="t">${esc(resultName(r))}</span><span class="mu blk">${esc(meta)}</span></div>
+        <button class="btn sm" data-action="add-special" data-id="${esc(r.id)}"${other ? ' disabled' : ''}>Añadir</button></div>`;
+    }).join('') || '<p class="mu">No hay nada más con ese nombre. Prueba con otras palabras del título.</p>';
+  }
+  return `<div class="panel left"><b>Añadir especiales</b>
+    <p class="mu">Se verán en esta ficha, ordenados por fecha de salida.</p>
+    <div class="row nowrap"><input type="text" data-bind="picker.q" value="${esc(p.q)}" aria-label="Buscar especiales" enterkeyhint="search">
+      <button class="btn" data-action="search-specials">Buscar</button></div>
+    ${body}
+    <button class="btn sm" data-action="toggle-picker">Cerrar</button></div>`;
+}
+
+/** Nombre, total y series de una ficha agrupada. */
+function renderEdit(u) {
+  const e = ui.edit;
+  if (!e || !u.group) return '';
+  return `<div class="panel left"><b>Editar ficha</b>
+    <label class="field"><span class="mu">Nombre</span><input type="text" data-bind="edit.name" value="${esc(e.name)}"></label>
+    <label class="field"><span class="mu">Cuántos números son en total, si lo sabes</span>
+      <input type="text" inputmode="numeric" data-bind="edit.total" value="${esc(e.total)}"></label>
+    <div class="row"><button class="btn pri" data-action="save-edit">Guardar</button>
+      <button class="btn" data-action="toggle-edit">Cancelar</button></div>
+    ${u.series.filter(s => s !== u.main).map(s => `<div class="pick"><div><span class="t">${esc(baseName(s.name))}</span></div>
+      <button class="btn sm" data-action="separate" data-id="${esc(s.id)}">Separar</button></div>`).join('')}
+    <p class="mu">Al separar, la serie vuelve a tener su propia ficha y conserva lo que tienes y has leído.</p></div>`;
+}
+
 function renderSeriesDetail(s) {
   const st = seriesStats(s);
-  const issues = s.issues.slice().sort((a, b) => byNumber(b, a));
-  const tile = i => {
-    const key = issueKey(s, i);
+  const entries = s.entries.slice().reverse();
+  const nextEntry = st.next && s.entries.find(e => e.issue === st.next);
+  const truncated = s.series.some(x => x.truncated);
+  const tile = entry => {
+    const i = entry.issue;
+    const name = entryLabel(s, entry);
+    const key = issueKey(entry.series, i);
     const pill = i.read ? '<em class="pill ok">Leído</em>' : i.own ? '<em class="pill">Tengo</em>' : '';
-    const label = `#${i.n}, ${i.read ? 'leído' : i.own ? 'lo tienes' : 'no lo tienes'}`;
+    const label = `${name}, ${i.read ? 'leído' : i.own ? 'lo tienes' : 'no lo tienes'}`;
     return `<button class="is${i.own ? '' : ' miss'}" data-action="issue-tile" data-issue="${esc(key)}" aria-label="${esc(label)}">
-      ${cover(i.img, s.name + ' #' + i.n, s.color, pill, { pop: ui.pop === key })}<span class="n">#${esc(i.n)}</span><span class="mu blk">${issueDate(i)}</span></button>`;
+      ${cover(i.img, entry.series.name + ' #' + i.n, entry.series.color, pill, { pop: ui.pop === key })}<span class="n">${esc(name)}</span><span class="mu blk">${issueDate(i)}</span></button>`;
   };
   const facts = [
     s.year ? `Desde ${esc(s.year)}.` : '',
     `Tienes ${st.own} y has leído ${st.read} de ${st.released}.`,
-  ].join(' ');
+    s.total ? `Publicados ${st.released} de ${s.total}.` : '',
+  ].filter(Boolean).join(' ');
   const c = esc(s.color);
   return `<div class="series" style="--c:${c};--acc:${c}">${backdrop(s.img, s.color)}
     <button class="back" data-action="back"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>Biblioteca</button>
@@ -763,19 +969,22 @@ function renderSeriesDetail(s) {
       <h1>${esc(s.name)}</h1>
       <p class="mu">${facts}</p>
       <span class="pg"><i style="width:${(st.progress * 100).toFixed(1)}%"></i></span>
-      ${st.next && s.follow ? `<span class="bubble big">${countdown(st.next)} el #${esc(st.next.n)}</span>` : ''}
+      ${st.next && s.follow ? `<span class="bubble big">${countdown(st.next)}${s.group && nextEntry.series !== s.main ? ': ' : ' el '}${esc(entryLabel(s, nextEntry))}</span>` : ''}
       <button class="switch" role="switch" aria-checked="${!!s.follow}" data-action="toggle-follow"><span class="tr"></span>Seguir novedades</button>
     </div>
     <div class="actions">
       <button class="btn" data-action="refresh-series">Actualizar</button>
       <button class="btn ${ui.quick ? 'on' : ''}" data-action="toggle-quick" aria-pressed="${ui.quick}">Modo rápido</button>
+      <button class="btn ${ui.picker ? 'on' : ''}" data-action="toggle-picker" aria-expanded="${!!ui.picker}">Añadir especiales</button>
+      ${s.group ? `<button class="btn ${ui.edit ? 'on' : ''}" data-action="toggle-edit" aria-expanded="${!!ui.edit}">Editar</button>` : ''}
       <button class="btn" data-action="remove-series">Quitar</button>
     </div>
-    ${s.err ? `<div class="alert open"><span class="t">No se pudo actualizar</span><p>${esc(s.err.msg)}</p>
-      <span class="mu blk">Falló ${ago(s.err.at)}${s.synced ? ' · última vez bien ' + ago(s.synced) : ''}</span></div>` : ''}
-    ${s.truncated ? '<p class="mu warn" style="margin-bottom:14px">Esta serie es muy larga y no se han cargado todos sus números.</p>' : ''}
+    ${renderEdit(s)}${renderPicker(s)}${renderSuggestions(s)}
+    ${s.series.filter(x => x.err).map(x => `<div class="alert open"><span class="t">No se pudo actualizar${s.group ? ' ' + esc(baseName(x.name)) : ''}</span><p>${esc(x.err.msg)}</p>
+      <span class="mu blk">Falló ${ago(x.err.at)}${x.synced ? ' · última vez bien ' + ago(x.synced) : ''}</span></div>`).join('')}
+    ${truncated ? '<p class="mu warn" style="margin-bottom:14px">Esta serie es muy larga y no se han cargado todos sus números.</p>' : ''}
     ${ui.quick ? '<p class="quickhint">Modo rápido: cada toque en una portada pasa de nada a «Tengo», luego a «Leído» y vuelta a empezar.</p>' : ''}
-    ${issues.length ? `<div class="issues">${issues.map(tile).join('')}</div>` : '<p class="mu">Sin números cargados. Pulsa Actualizar.</p>'}
+    ${entries.length ? `<div class="issues">${entries.map(tile).join('')}</div>` : '<p class="mu">Sin números cargados. Pulsa Actualizar.</p>'}
   </div>`;
 }
 
@@ -882,7 +1091,7 @@ function renderSheet() {
         <button class="btn ${i.own ? 'on' : ''}${ui.pop === 'own' ? ' pop' : ''}" data-action="sheet-toggle" data-field="own" aria-pressed="${i.own}">Lo tengo</button>
         <button class="btn ${i.read ? 'on' : ''}${ui.pop === 'read' ? ' pop' : ''}" data-action="sheet-toggle" data-field="read" aria-pressed="${i.read}">Leído</button>
         <div class="bulk">
-          <p class="mu">Todo hasta el #${esc(i.n)}:</p>
+          <p class="mu">${groupOf(s.id) ? 'Todo lo que salió hasta este:' : `Todo hasta el #${esc(i.n)}:`}</p>
           <div class="row">
             <button class="btn sm" data-action="sheet-bulk" data-field="own">Tengo</button>
             <button class="btn sm" data-action="sheet-bulk" data-field="read">Leído</button>
@@ -1019,8 +1228,10 @@ async function search() {
   const box = $('#res');
   box.innerHTML = '<p class="mu">Buscando…</p>';
   try {
-    const data = await api('/series/?name=' + encodeURIComponent(q));
+    const data = await api(searchPath(q));
     ui.searchResults = data.results || [];
+    ui.picked.clear();
+    ui.draft = { name: cap(q), total: '', q };
     renderSearch();
   } catch (e) {
     box.innerHTML = '';
@@ -1035,45 +1246,159 @@ function renderSearch() {
     box.innerHTML = '<p class="mu">Sin resultados. La búsqueda es literal: revisa guiones y el título exacto.</p>';
     return;
   }
-  box.innerHTML = results.map((r, idx) => {
+  const n = ui.picked.size;
+  const hint = results.length > 1
+    ? '<p class="mu" style="margin-bottom:12px">¿Son especiales de un mismo evento? Márcalos para juntarlos en una sola ficha.</p>' : '';
+  box.innerHTML = hint + results.map((r, idx) => {
     const followed = !!findSeries(r.id);
-    const meta = [r.volume ? 'Vol. ' + r.volume : '', r.year_began || '', r.issue_count ? r.issue_count + ' números' : '']
-      .filter(Boolean).join(' · ');
-    return `<div class="panel res"><div><h3>${esc(r.series || r.name)}</h3><p class="mu">${esc(meta)}</p></div>
+    const other = groupOf(r.id);
+    const on = ui.picked.has(idx);
+    const meta = resultMeta(r) + (other ? ` · en ${other.name}` : '');
+    return `<div class="panel res"><button class="check" role="checkbox" aria-checked="${on}" data-action="pick-result" data-idx="${idx}"
+        aria-label="Marcar ${esc(resultName(r))}"${other ? ' disabled' : ''}></button>
+      <div><h3>${esc(resultName(r))}</h3><p class="mu">${esc(meta)}</p></div>
       <button class="btn" data-action="follow-result" data-idx="${idx}" ${followed ? 'disabled' : ''}>${followed ? 'Ya la sigues' : 'Seguir'}</button></div>`;
-  }).join('');
+  }).join('') + (n ? `<div class="panel join">
+    <b>Juntar ${n === 1 ? '1 serie' : n + ' series'} en un evento</b>
+    <div class="row nowrap">
+      <label class="field"><span class="mu">Nombre</span><input type="text" data-bind="draft.name" value="${esc(ui.draft.name)}"></label>
+      <label class="field short"><span class="mu">Total</span><input type="text" inputmode="numeric" data-bind="draft.total" value="${esc(ui.draft.total)}" placeholder="?" aria-label="Cuántos números son en total, si lo sabes"></label>
+    </div>
+    <button class="btn pri" data-action="create-event">Juntar</button></div>` : '');
+}
+
+/** Carga de Metron una serie elegida en una búsqueda y la añade. Si falla, no se añade a medias. */
+async function addSeries(r, follow = true) {
+  const existing = findSeries(r.id);
+  if (existing) return existing;
+  const series = {
+    id: r.id,
+    name: resultName(r) + (r.volume ? ' vol. ' + r.volume : ''),
+    year: r.year_began || '',
+    color: pickColor(),
+    follow,
+    issues: [],
+    img: '',
+    synced: 0,
+  };
+  await refreshSeries(series);
+  if (findSeries(r.id)) return findSeries(r.id);
+  state.series.push(series);
+  saveState();
+  persistStorage();
+  return series;
 }
 
 async function followResult(btn) {
   const r = ui.searchResults[+btn.dataset.idx];
   if (!r || findSeries(r.id)) return;
-  const series = {
-    id: r.id,
-    name: (r.series || r.name) + (r.volume ? ' vol. ' + r.volume : ''),
-    year: r.year_began || '',
-    color: pickColor(),
-    follow: true,
-    issues: [],
-    img: '',
-    synced: 0,
-  };
   btn.disabled = true;
   btn.textContent = 'Cargando…';
+  let series;
   try {
-    await refreshSeries(series);
+    series = await addSeries(r);
   } catch (e) {
     toast(e.message);
     btn.disabled = false;
     btn.textContent = 'Seguir';
-    return;                       // no se añade una serie a medias
+    return;
   }
-  if (findSeries(series.id)) return;
-  state.series.push(series);
-  saveState();
-  persistStorage();
   toast(series.truncated ? 'Serie añadida (es muy larga: faltan números)' : 'Serie añadida');
   renderSearch();
   navigate({ tab: 'lib', openId: series.id, sheet: null });
+}
+
+function newGroup(fields) {
+  const g = { id: 'g' + Date.now(), main: null, total: 0, sugg: [], seen: [], checked: Date.now(), ...fields };
+  state.groups.push(g);
+  return g;
+}
+
+/** Junta en un evento los resultados marcados, añadiendo los que aún no se siguen. */
+async function createEvent(btn) {
+  const { name, total, q } = ui.draft;
+  const results = ui.searchResults;
+  const chosen = [...ui.picked].map(idx => results[idx]);
+  const members = [];
+  const failed = [];
+  let reason = '';
+  btn.disabled = true;
+  for (const r of chosen) {
+    btn.textContent = `Cargando ${members.length + failed.length + 1} de ${chosen.length}…`;
+    try {
+      members.push((await addSeries(r)).id);
+    } catch (e) {
+      failed.push(String(r.id));
+      reason = e.message;
+    }
+  }
+  const free = members.filter(id => findSeries(id) && !groupOf(id));
+  if (!free.length) {
+    toast(reason || 'Esas series ya están en otra ficha');
+    btn.disabled = false;
+    btn.textContent = 'Juntar';
+    return;
+  }
+  const g = newGroup({
+    name: name.trim() || cap(q), members: free, total: toTotal(total), q,
+    seen: results.map(r => String(r.id)).filter(id => !failed.includes(id)),
+  });
+  saveState();
+  if (ui.searchResults === results) { ui.picked.clear(); renderSearch(); }
+  toast(failed.length ? `Evento creado, pero faltan ${failed.length} por cargar: ${reason}` : 'Evento creado');
+  if (ui.tab === 'add') navigate({ tab: 'lib', openId: g.id, sheet: null });
+  else render();
+}
+
+async function searchSpecials() {
+  const p = ui.picker;
+  const q = p.q.trim();
+  if (!q || p.busy) return;
+  p.busy = true;
+  renderLibrary();
+  try {
+    p.results = (await api(searchPath(q))).results || [];
+    p.found = q;
+  } catch (e) {
+    toast(e.message);
+  }
+  p.busy = false;
+  if (ui.picker === p && ui.tab === 'lib') renderLibrary();
+}
+
+/** Añade un especial a la ficha abierta; si era una serie suelta, pasa a ser la principal del grupo. */
+async function addSpecial(btn) {
+  const unit = findUnit(ui.openId);
+  const id = btn.dataset.id;
+  const p = ui.picker;
+  const r = [...((p && p.results) || []), ...(unit.group ? unit.group.sugg : [])].find(x => String(x.id) === id);
+  if (!r) return;
+  btn.disabled = true;
+  btn.textContent = 'Cargando…';
+  let special;
+  try {
+    special = await addSeries(r, unit.follow);
+  } catch (e) {
+    toast(e.message);
+    btn.disabled = false;
+    btn.textContent = 'Añadir';
+    return;
+  }
+  // Mientras cargaba, la ficha ha podido cambiar: se vuelve a buscar.
+  const target = findUnit(unit.series[0].id);
+  if (!target || groupOf(special.id)) { render(); return; }
+  let g = target.group;
+  if (!g) {
+    g = newGroup({ name: target.name, main: target.id, members: [target.id], q: p.found });
+    if (String(ui.openId) === String(target.id)) moveOpenTo(g.id);
+  }
+  g.members.push(special.id);
+  g.sugg = g.sugg.filter(x => String(x.id) !== id);
+  // Lo que ya se ha visto en esta búsqueda no se propondrá después como novedad.
+  if (p && p.results) g.seen = [...new Set([...g.seen, ...p.results.map(x => String(x.id))])];
+  saveState();
+  render();
+  toast(`${baseName(special.name)} añadido a ${g.name}`);
 }
 
 async function persistStorage() {
@@ -1091,7 +1416,8 @@ async function persistStorage() {
 const actions = {
   'open-series': el => {
     const from = el.querySelector('.cv') || (el.closest('.feat') && el.closest('.feat').querySelector('.cv'));
-    navigate({ openId: el.dataset.id, sheet: null }, from);
+    const unit = findUnit(el.dataset.id);
+    if (unit) navigate({ openId: unit.id, sheet: null }, from);
   },
   'go-add': () => navigate({ tab: 'add', openId: null, sheet: null }),
   'back': () => goBack('series'),
@@ -1138,19 +1464,20 @@ const actions = {
     restoreFocus(el.dataset.issue);
   },
   'toggle-follow': () => {
-    const s = findSeries(ui.openId);
-    s.follow = !s.follow;
+    const unit = findUnit(ui.openId);
+    unit.series.forEach(s => { s.follow = !unit.follow; });
     saveState();
     render();
   },
   'toggle-quick': () => { ui.quick = !ui.quick; renderLibrary(); },
   'refresh-series': async el => {
-    const s = findSeries(ui.openId);
+    const unit = findUnit(ui.openId);
     el.disabled = true;
     el.textContent = 'Actualizando…';
     try {
-      await refreshSeries(s);
-      toast(s.truncated ? 'Actualizada (faltan números: serie muy larga)' : 'Serie actualizada');
+      for (const s of unit.series) await refreshSeries(s);
+      if (unit.group) await checkGroup(unit.group);
+      toast(unit.series.some(s => s.truncated) ? 'Actualizada (faltan números: serie muy larga)' : 'Serie actualizada');
     } catch (e) {
       toast(e.message);
     }
@@ -1158,14 +1485,71 @@ const actions = {
     render();
   },
   'remove-series': () => {
-    const s = findSeries(ui.openId);
-    if (!confirm(`¿Quitar “${s.name}” y su progreso?`)) return;
-    const index = state.series.indexOf(s);
-    state.series.splice(index, 1);
+    const { name, series, group } = findUnit(ui.openId);
+    const question = group && series.length > 1
+      ? `¿Quitar “${name}” con sus ${series.length} series y su progreso? Si solo quieres dejar de juntarlas, usa Editar.`
+      : `¿Quitar “${name}” y su progreso?`;
+    if (!confirm(question)) return;
+    const removed = state.series.map((s, index) => ({ s, index })).filter(x => series.includes(x.s));
+    state.series = state.series.filter(s => !series.includes(s));
+    state.groups = state.groups.filter(g => g !== group);
     saveState();
     ui.quick = false;
     goBack('series');
-    toast('Serie quitada', { label: 'Deshacer', run: () => { state.series.splice(index, 0, s); saveState(); render(); } });
+    toast('Serie quitada', { label: 'Deshacer', run: () => {
+      removed.forEach(({ s, index }) => state.series.splice(index, 0, s));
+      if (group) state.groups.push(group);
+      saveState();
+      render();
+    } });
+  },
+  'pick-result': el => {
+    const idx = +el.dataset.idx;
+    if (!ui.picked.delete(idx)) ui.picked.add(idx);
+    renderSearch();
+    $(`#res [data-action="pick-result"][data-idx="${idx}"]`).focus({ preventScroll: true });
+  },
+  'create-event': el => createEvent(el),
+  'toggle-picker': () => {
+    const unit = findUnit(ui.openId);
+    ui.edit = null;
+    ui.picker = ui.picker ? null : { q: (unit.group && unit.group.q) || baseName(unit.name), results: null, busy: false };
+    renderLibrary();
+    if (ui.picker) searchSpecials();
+  },
+  'search-specials': () => searchSpecials(),
+  'add-special': el => addSpecial(el),
+  'skip-special': el => {
+    const g = findGroup(ui.openId);
+    g.seen.push(el.dataset.id);
+    g.sugg = g.sugg.filter(r => String(r.id) !== el.dataset.id);
+    saveState();
+    renderLibrary();
+  },
+  'toggle-edit': () => {
+    const g = findGroup(ui.openId);
+    ui.picker = null;
+    ui.edit = ui.edit ? null : { name: g.name, total: g.total || '' };
+    renderLibrary();
+  },
+  'save-edit': () => {
+    const g = findGroup(ui.openId);
+    g.name = ui.edit.name.trim() || g.name;
+    g.total = toTotal(ui.edit.total);
+    ui.edit = null;
+    saveState();
+    renderLibrary();
+  },
+  'separate': el => {
+    const unit = findUnit(ui.openId);
+    separate(unit.group, el.dataset.id);
+    if (!findGroup(unit.id)) {                       // ya no queda nada junto
+      ui.edit = null;
+      moveOpenTo(unit.main ? unit.main.id : el.dataset.id);
+    }
+    saveState();
+    render();
+    toast('Separada: vuelve a tener su propia ficha');
   },
   'pick-day': el => { ui.selectedDay = ui.selectedDay === el.dataset.day ? null : el.dataset.day; renderCalendar(); },
   'sheet-close': () => goBack('sheet'),
@@ -1180,14 +1564,18 @@ const actions = {
   'sheet-bulk': el => {
     const { series, issue } = findIssue(ui.sheet);
     const field = el.dataset.field;
-    const snap = snapshotIssues(series);
-    const targets = series.issues.filter(i => byNumber(i, issue) <= 0 && !i[field]);
+    const unit = findUnit(series.id);
+    const snaps = unit.series.map(s => [s, snapshotIssues(s)]);
+    const upTo = unit.group
+      ? unit.issues.slice(0, unit.issues.indexOf(issue) + 1)            // en un grupo manda la fecha de salida
+      : series.issues.filter(i => byNumber(i, issue) <= 0);
+    const targets = upTo.filter(i => !i[field]);
     targets.forEach(i => setIssue(i, field, true));
     saveState();
     render();
     const word = field === 'read' ? 'leídos' : 'como “Tengo”';
     toast(targets.length ? `${targets.length} números marcados ${word}` : 'Ya estaban todos marcados',
-      targets.length ? { label: 'Deshacer', run: () => { restoreIssues(series, snap); saveState(); render(); } } : undefined);
+      targets.length ? { label: 'Deshacer', run: () => { snaps.forEach(([s, snap]) => restoreIssues(s, snap)); saveState(); render(); } } : undefined);
   },
   'follow-result': el => followResult(el),
 };
@@ -1210,7 +1598,14 @@ document.addEventListener('change', e => {
   if (e.target.id === 'sort') { state.sort = e.target.value; saveState(); renderLibrary(); }
 });
 
+// Los campos que se repintan guardan lo escrito en `ui` (data-bind="draft.name").
+document.addEventListener('input', e => {
+  const [obj, key] = (e.target.dataset.bind || '').split('.');
+  if (key && ui[obj]) ui[obj][key] = e.target.value;
+});
+
 document.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.target.dataset.bind === 'picker.q') searchSpecials();
   if (e.key === 'Escape' && ui.sheet) goBack('sheet');
 });
 
