@@ -248,3 +248,23 @@ nav button.on .nb{position:static;margin-left:-2px;box-shadow:none}
 .alert.open .t{color:var(--warn)}
 .series .alert{text-align:left}
 .err-dot{position:absolute;right:7px;top:7px;width:22px;height:22px;border-radius:50%;background:var(--warn);color:var(--bg);font:800 .8rem/22px var(--display);text-align:center;box-shadow:0 0 0 2px var(--bg);z-index:1}
+
+/* ---------- Eventos y especiales ---------- */
+.nowrap{flex-wrap:nowrap}
+.left{text-align:left;display:flex;flex-direction:column;gap:12px}
+.left>.btn{align-self:flex-start}
+.field{display:block;flex:1;min-width:0}
+.field .mu{display:block;margin-bottom:4px}
+.field.short{flex:0 0 84px}
+.pick{display:flex;align-items:center;gap:8px;border-top:1px solid var(--line);padding-top:12px}
+.pick>div{flex:1;min-width:0;overflow-wrap:anywhere}
+.pick .btn{flex:none}
+.res>div{flex:1;min-width:0}
+.check{position:relative;width:26px;height:26px;flex:none;border-radius:8px;border:2px solid var(--mu);transition:background .2s}
+.check::before{content:"";position:absolute;inset:-11px}     /* zona de toque de 44 px */
+.check[aria-checked=true]{background:var(--paper);border-color:var(--paper)}
+.check[aria-checked=true]::after{content:"";position:absolute;left:7px;top:2px;width:6px;height:12px;border:solid var(--bg);border-width:0 3px 3px 0;transform:rotate(45deg)}
+.check:disabled{opacity:.3;cursor:default}
+.join{position:sticky;bottom:calc(84px + env(safe-area-inset-bottom,0px));z-index:4;background:#1B1C27;display:flex;flex-direction:column;gap:10px;box-shadow:0 18px 40px -8px rgba(0,0,0,.8)}
+.issues,.shelf{align-items:start}
+.is .n{overflow-wrap:anywhere;line-height:1.2}
